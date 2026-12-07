@@ -4765,19 +4765,44 @@ mod imp {
         /// helper is an example that runs as a real process-group leader.
         fn task_timeout_helper_path() -> std::path::PathBuf {
             let cargo = option_env!("CARGO").unwrap_or("cargo");
-            let built = Command::new(cargo)
-                .args(["build", "--quiet", "--example", "task_timeout_helper"])
+            let output = Command::new(cargo)
+                .args([
+                    "build",
+                    "--example",
+                    "task_timeout_helper",
+                    "--message-format=json",
+                ])
                 .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .status()
+                .stderr(Stdio::inherit())
+                .output()
                 .expect("build task_timeout_helper");
-            assert!(built.success(), "task_timeout_helper builds");
+            assert!(output.status.success(), "task_timeout_helper builds");
 
-            let test_bin = std::env::current_exe().expect("resolve service test executable");
-            let profile_dir = test_bin
-                .parent()
-                .and_then(std::path::Path::parent)
-                .expect("service test executable has a profile directory");
-            let helper = profile_dir.join("examples").join("task_timeout_helper");
+            let helper = String::from_utf8(output.stdout)
+                .expect("cargo emitted valid UTF-8 JSON")
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find_map(|message| {
+                    let target = message.get("target")?;
+                    let is_artifact = message.get("reason").and_then(serde_json::Value::as_str)
+                        == Some("compiler-artifact");
+                    let is_example = target
+                        .get("kind")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|kinds| {
+                            kinds.iter().any(|kind| kind.as_str() == Some("example"))
+                        });
+                    let is_timeout_helper = target.get("name").and_then(serde_json::Value::as_str)
+                        == Some("task_timeout_helper");
+                    if !is_artifact || !is_example || !is_timeout_helper {
+                        return None;
+                    }
+                    message
+                        .get("executable")
+                        .and_then(serde_json::Value::as_str)
+                        .map(std::path::PathBuf::from)
+                })
+                .expect("cargo reported task_timeout_helper executable");
             assert!(
                 helper.is_file(),
                 "task_timeout_helper at {}",
