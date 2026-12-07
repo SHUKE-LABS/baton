@@ -438,6 +438,10 @@ release_npm_write_root_manifest() {
   "version": "${version}",
   "description": "An AI-to-AI harness focused on structured agent communication.",
   "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SHUKE-LABS/baton.git"
+  },
   "bin": {
     "baton": "bin/baton.js"
   },
@@ -484,6 +488,10 @@ release_npm_write_platform_manifest() {
   "version": "${version}",
   "description": "Native Baton binary for ${npm_os}/${npm_cpu}.",
   "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SHUKE-LABS/baton.git"
+  },
   "files": [
     "bin"
   ],
@@ -544,6 +552,14 @@ function sameObject(actual, expected) {
   const expectedKeys = Object.keys(expected).sort();
   return actualKeys.length === expectedKeys.length &&
     actualKeys.every((key, index) => key === expectedKeys[index] && actual[key] === expected[key]);
+}
+
+const expectedRepository = {
+  type: 'git',
+  url: 'git+https://github.com/SHUKE-LABS/baton.git',
+};
+if (!sameObject(manifest.repository, expectedRepository)) {
+  fail('repository must be exactly the Baton GitHub repository');
 }
 
 if (kind === 'root') {
