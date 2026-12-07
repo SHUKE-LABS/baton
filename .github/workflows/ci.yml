@@ -64,6 +64,29 @@ jobs:
         shell: bash
         run: bash scripts/release.sh verify-docs
 
+  # The ordinary Linux matrix is allowed to run on hosts whose user-namespace
+  # policy disables the optional session boundary. This job is the positive
+  # capability proof for #396 and must fail if the exact launcher probe fails.
+  pid-namespace-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Require PID namespace probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          unshare --user --map-current-user --pid --fork --mount-proc --kill-child true
+
+      - name: Test Linux PID namespace isolation
+        shell: bash
+        env:
+          BATON_REQUIRE_PID_ISOLATION: "1"
+        run: cargo test --test integration_test service_pid_namespace_isolation -- --nocapture
+
   # Verifies the opt-in `local` feature (the in-process provider path kept as
   # an escape hatch) still builds and tests cleanly on its own — the default
   # matrix above never enables it, so nothing else would catch a regression.

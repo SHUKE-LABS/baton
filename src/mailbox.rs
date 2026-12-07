@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::error::{BatonError, Result};
+use crate::identity::process_scope_id;
 use crate::message::MessageEnvelope;
 
 /// Name of the lockfile at the mailbox root guarding single-instance access.
@@ -764,7 +765,7 @@ pub fn try_claim_response(outbox: &Path, request_key: &str) -> Result<Option<Mes
     let key = safe_key(request_key)?;
     let src = outbox.join(file_name(&key));
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let claim = outbox.join(format!(".{key}.{}.{seq}.claimed", std::process::id()));
+    let claim = outbox.join(format!(".{key}.{}.{seq}.claimed", process_scope_id()));
     match fs::rename(&src, &claim) {
         Ok(()) => match read_envelope(&claim) {
             Ok(envelope) => {
@@ -873,7 +874,7 @@ pub(crate) fn is_safe_key(key: &str) -> bool {
 /// rather than duplicating the temp-file-then-rename dance.
 pub(crate) fn atomic_write(dir: &Path, final_name: &str, contents: &str) -> Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{final_name}.{}.{seq}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".{final_name}.{}.{seq}.tmp", process_scope_id()));
     {
         let mut file = create_tmp_file(dir, &tmp)?;
         file.write_all(contents.as_bytes())

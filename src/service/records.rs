@@ -1,12 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{BatonError, Result};
+use crate::identity::process_scope_id;
 use crate::mailbox;
 use crate::task::TaskRecord;
 
@@ -444,6 +445,56 @@ pub(super) fn task_channel(control: &Path) -> RequestChannel<'_> {
     )
 }
 
+pub(super) fn control_requests_dir(control: &Path) -> PathBuf {
+    control.join("control-requests")
+}
+
+pub(super) fn control_processing_dir(control: &Path) -> PathBuf {
+    control.join("control-processing")
+}
+
+pub(super) fn control_responses_dir(control: &Path) -> PathBuf {
+    control.join("control-responses")
+}
+
+pub(super) fn control_channel(control: &Path) -> RequestChannel<'_> {
+    RequestChannel::new(
+        control,
+        control_requests_dir(control),
+        control_processing_dir(control),
+        control_responses_dir(control),
+    )
+}
+
+/// Removes abandoned host-control responses after a bounded retention window.
+/// A caller can disappear immediately after submitting `service stop` (for
+/// example when it stops its own serve), so the live runner must not retain
+/// those response files forever.
+pub(super) fn reclaim_control_responses(control: &Path, max_age: Duration) -> Result<()> {
+    let dir = control_responses_dir(control);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(BatonError::Io(format!("could not read {dir:?}: {err}"))),
+    };
+    let now = SystemTime::now();
+    for entry in entries {
+        let path = mailbox::dir_entry(entry, &dir)?.path();
+        if mailbox::json_key(&path).is_none() {
+            continue;
+        }
+        let stale = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn task_start_ack_dir(control: &Path) -> PathBuf {
     control.join("task-start-ack")
 }
@@ -482,7 +533,7 @@ pub(super) fn sessions_dir(control: &Path) -> PathBuf {
 pub(super) fn fresh_request_id() -> String {
     format!(
         "req-{}-{}-{}",
-        std::process::id(),
+        process_scope_id(),
         crate::events::now_ms(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     )
@@ -491,7 +542,7 @@ pub(super) fn fresh_request_id() -> String {
 pub(super) fn fresh_session_id() -> String {
     format!(
         "svc-{}-{}-{}",
-        std::process::id(),
+        process_scope_id(),
         crate::events::now_ms(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     )
@@ -500,7 +551,7 @@ pub(super) fn fresh_session_id() -> String {
 pub(super) fn fresh_task_id() -> String {
     format!(
         "task-{}-{}-{}",
-        std::process::id(),
+        process_scope_id(),
         crate::events::now_ms(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     )
@@ -952,4 +1003,29 @@ pub(super) fn write_task_start_response(
         }
     }
     task_channel(control).write_response(request_id, response, "task start response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reclaim_control_responses_removes_orphaned_response() {
+        let root = std::env::temp_dir().join(format!(
+            "baton-control-response-reclaim-{}-{}",
+            process_scope_id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let responses = control_responses_dir(&root);
+        fs::create_dir_all(&responses).expect("create response directory");
+        let response = mailbox::file_name("orphaned-control-request");
+        mailbox::atomic_write(&responses, &response, "{\"output\":\"\"}")
+            .expect("write orphaned response");
+        assert!(responses.join(&response).is_file());
+
+        reclaim_control_responses(&root, Duration::ZERO).expect("reclaim response");
+
+        assert!(!responses.join(response).exists());
+        let _ = fs::remove_dir_all(root);
+    }
 }

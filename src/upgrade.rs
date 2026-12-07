@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{BatonError, Result};
+use crate::identity::process_scope_id;
 use crate::mailbox;
 use crate::roles::{self, RolesHome};
 use crate::service::{self, ServiceSnapshot};
@@ -93,7 +94,11 @@ pub fn execute(cmd: UpgradeCommand, pretty: bool, mut out: impl Write) -> Result
             let json = crate::cli::to_user_json(&report, pretty, "upgrade check")?;
             writeln!(out, "{json}").map_err(io_err)
         }
-        UpgradeCommand::Adopt { yes } => adopt(yes, out),
+        UpgradeCommand::Adopt { yes } => {
+            let control = roles::resolve_control_dir(None)?;
+            service::ensure_host_namespace(&control, "upgrade")?;
+            adopt(yes, out)
+        }
         UpgradeCommand::Upgrade {
             version,
             yes,
@@ -744,7 +749,7 @@ impl Scratch {
             .map(|d| d.as_nanos())
             .unwrap_or_default();
         let path =
-            std::env::temp_dir().join(format!("baton-upgrade-{}-{nanos}", std::process::id()));
+            std::env::temp_dir().join(format!("baton-upgrade-{}-{nanos}", process_scope_id()));
         fs::create_dir_all(&path)
             .map_err(|err| BatonError::Io(format!("could not create {path:?}: {err}")))?;
         Ok(Self { path })
@@ -1130,6 +1135,8 @@ fn upgrade(
     control: Option<String>,
     mut out: impl Write,
 ) -> Result<()> {
+    let control_dir = roles::resolve_control_dir(control)?;
+    service::ensure_host_namespace(&control_dir, "upgrade")?;
     let install = Install::current()?;
     let release = Release::from_env()?;
     let _lock = acquire_lock(&install)?;
@@ -1152,7 +1159,6 @@ fn upgrade(
         .map_err(io_err);
     }
 
-    let control_dir = roles::resolve_control_dir(control)?;
     let before = service::service_snapshot(&control_dir)?;
     if cfg!(windows)
         && let Some(blocker) = windows_service_blocker(&control_dir, &before)

@@ -21,6 +21,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{BatonError, Result};
+use crate::identity::process_scope_id;
 use crate::mailbox;
 use crate::message::{MessageEnvelope, MessageKind};
 use crate::session::SessionManifest;
@@ -219,7 +220,7 @@ pub fn send(args: SendArgs, mut out: impl Write) -> Result<()> {
     let ts_ms = now_ns() / 1_000_000;
     let conversation_id = format!("conv-{ts_ms}");
     let mut envelope = MessageEnvelope::new(
-        format!("{conversation_id}-{ts_ms}-{}", std::process::id()),
+        format!("{conversation_id}-{ts_ms}-{}", process_scope_id()),
         conversation_id,
         args.from.clone(),
         args.to.clone(),
@@ -350,7 +351,7 @@ fn record_queued(
     let tmp = dir.join(format!(
         ".{}.tmp.{}.{}",
         safe_token(&envelope.message_id),
-        std::process::id(),
+        process_scope_id(),
         now_ns()
     ));
     fs::write(&tmp, &line).map_err(|e| io(&format!("could not write {}", tmp.display()), e))?;

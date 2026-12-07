@@ -66,13 +66,100 @@
 //! choosing a Windows host-service manager remains a packaging concern.
 
 use std::io::Write;
-#[cfg(any(unix, windows))]
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::process::{Command as ProbeCommand, Stdio as ProbeStdio};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BatonError, Result};
 use crate::task::TaskCommand;
+
+#[cfg(target_os = "linux")]
+const PID_NAMESPACE_ARGS: [&str; 6] = [
+    "--user",
+    "--map-current-user",
+    "--pid",
+    "--fork",
+    "--mount-proc",
+    "--kill-child",
+];
+
+/// The one capability decision made by a live service runner. The resolved
+/// launcher path is retained so a later PATH change cannot silently replace
+/// the boundary with another executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionIsolation {
+    #[cfg(target_os = "linux")]
+    LinuxPidNamespace {
+        launcher: PathBuf,
+    },
+    Unavailable,
+}
+
+impl SessionIsolation {
+    pub(crate) fn status(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxPidNamespace { .. } => "available",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub(crate) fn launcher(&self) -> Option<&Path> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxPidNamespace { launcher } => Some(launcher),
+            Self::Unavailable => None,
+        }
+    }
+}
+
+/// Probes namespace support once, at `service run` startup.
+pub(crate) fn probe_session_isolation() -> SessionIsolation {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(launcher) = find_executable("unshare") else {
+            return SessionIsolation::Unavailable;
+        };
+        let probe = ProbeCommand::new(&launcher)
+            .args(PID_NAMESPACE_ARGS)
+            .arg("true")
+            .stdin(ProbeStdio::null())
+            .stdout(ProbeStdio::null())
+            .stderr(ProbeStdio::null())
+            .status();
+        if matches!(probe, Ok(status) if status.success()) {
+            SessionIsolation::LinuxPidNamespace { launcher }
+        } else {
+            SessionIsolation::Unavailable
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SessionIsolation::Unavailable
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn find_executable(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        return std::fs::canonicalize(candidate).ok();
+    }
+    None
+}
 
 /// Schema tag for a [`SessionSpec`] request, stamped for forward-compatible
 /// parsing (unchecked today — there is only one version).
@@ -250,6 +337,11 @@ pub struct ServiceSnapshot {
 /// Probes `control` without signalling or changing any record.
 #[cfg(any(unix, windows))]
 pub fn service_snapshot(control: &Path) -> Result<ServiceSnapshot> {
+    if control::control_request_requires_host_proxy(control) {
+        return Err(BatonError::Io(
+            "baton upgrade must run in the host service namespace; use a host tmux, systemd-run --user, or localhost SSH escape hatch".to_string(),
+        ));
+    }
     let live = control::probe_control(control)? == control::ControlLiveness::Live;
     let active_sessions = records::list_session_records(control)?
         .into_iter()
@@ -262,10 +354,28 @@ pub fn service_snapshot(control: &Path) -> Result<ServiceSnapshot> {
     })
 }
 
+/// Refuses operations that would inspect or mutate host-owned process records
+/// from inside an isolated session. Commands that can be proxied have their
+/// own request path; teardown and upgrade remain host-only in this slice.
+#[cfg(any(unix, windows))]
+pub(crate) fn ensure_host_namespace(control: &Path, operation: &str) -> Result<()> {
+    if control::control_request_requires_host_proxy(control) {
+        return Err(BatonError::Io(format!(
+            "baton {operation} must run in the host service namespace; use a host tmux, systemd-run --user, or localhost SSH escape hatch"
+        )));
+    }
+    Ok(())
+}
+
 /// No service can run on this host, so there is nothing to coordinate with.
 #[cfg(not(any(unix, windows)))]
 pub fn service_snapshot(_control: &std::path::Path) -> Result<ServiceSnapshot> {
     Ok(ServiceSnapshot::default())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn ensure_host_namespace(_control: &Path, _operation: &str) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(any(unix, windows))]
@@ -704,8 +814,18 @@ mod imp {
         program: &std::ffi::OsStr,
         spec: &SessionSpec,
         stderr_path: &Path,
+        isolation: &SessionIsolation,
     ) -> Result<Command> {
-        let mut command = Command::new(program);
+        let mut command = match isolation {
+            #[cfg(target_os = "linux")]
+            SessionIsolation::LinuxPidNamespace { launcher } => {
+                let mut command = Command::new(launcher);
+                command.args(PID_NAMESPACE_ARGS);
+                command.arg(program);
+                command
+            }
+            SessionIsolation::Unavailable => Command::new(program),
+        };
         command.args(serve_argv(spec));
         command.stdin(Stdio::null());
         command.stdout(Stdio::null());
@@ -736,8 +856,28 @@ mod imp {
     /// through the inherited `PATH` at spawn time. Other spawn-failure kinds
     /// are unrelated to binary replacement and are not retried.
     pub(super) fn spawn_serve_child(spec: &SessionSpec, stderr_path: &Path) -> Result<Child> {
+        spawn_serve_child_with_isolation(spec, stderr_path, &SessionIsolation::Unavailable)
+    }
+
+    pub(super) fn spawn_serve_child_with_isolation(
+        spec: &SessionSpec,
+        stderr_path: &Path,
+        isolation: &SessionIsolation,
+    ) -> Result<Child> {
         let exe = current_baton_exe()?;
-        let primary = serve_command(exe.as_os_str(), spec, stderr_path)?.spawn();
+        // When `unshare` is the outer command, its own `spawn()` can succeed
+        // even if the target baton executable is missing: the failure then
+        // happens inside the namespace and looks like a successfully admitted
+        // session. Preserve the existing replacement/fallback semantics by
+        // checking the target before putting the wrapper in front of it.
+        let primary = if isolation_target_resolvable(exe.as_os_str(), isolation) {
+            serve_command(exe.as_os_str(), spec, stderr_path, isolation)?.spawn()
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the current baton executable is not resolvable",
+            ))
+        };
         let err = match primary {
             Ok(child) => return Ok(child),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => err,
@@ -756,18 +896,58 @@ mod imp {
                 exe.display()
             )));
         };
-        serve_command(&argv0, spec, stderr_path)?
-            .spawn()
-            .map_err(|retry_err| {
-                BatonError::Io(format!(
-                    "could not spawn baton serve: the running executable at {} was replaced \
+        let retry = if isolation_target_resolvable(&argv0, isolation) {
+            serve_command(&argv0, spec, stderr_path, isolation)?.spawn()
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the launch-identity baton executable is not resolvable",
+            ))
+        };
+        retry.map_err(|retry_err| {
+            BatonError::Io(format!(
+                "could not spawn baton serve: the running executable at {} was replaced \
                  ({err}) and its launch identity {:?} is also unusable ({retry_err}); restart \
                  the baton service (`baton service teardown` then relaunch `service run`, or \
                  `systemctl --user restart baton.service` for the packaged unit)",
-                    exe.display(),
-                    argv0
-                ))
-            })
+                exe.display(),
+                argv0
+            ))
+        })
+    }
+
+    fn isolation_target_resolvable(
+        program: &std::ffi::OsStr,
+        isolation: &SessionIsolation,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        if matches!(isolation, SessionIsolation::LinuxPidNamespace { .. }) {
+            return executable_resolvable(program);
+        }
+        let _ = (program, isolation);
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn executable_resolvable(program: &std::ffi::OsStr) -> bool {
+        let path = Path::new(program);
+        if path.is_absolute() || path.components().count() > 1 {
+            return executable_file(path);
+        }
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&path_var)
+            .map(|directory| directory.join(program))
+            .any(|candidate| executable_file(&candidate))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn executable_file(path: &Path) -> bool {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return false;
+        };
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
 
     /// Spawns `spec`'s command as its own process-group leader, stdout/stderr
@@ -2579,8 +2759,13 @@ mod imp {
             )
             .expect("write session spec");
 
-            let outcome = handle_start_request(&dir.path, "session-fail", &spec_path)
-                .expect("admission failure is a handled response, not a request-loop error");
+            let outcome = handle_start_request(
+                &dir.path,
+                "session-fail",
+                &spec_path,
+                &SessionIsolation::Unavailable,
+            )
+            .expect("admission failure is a handled response, not a request-loop error");
             assert!(outcome.is_none(), "a failed admission returns no session");
 
             let response_path = responses_dir(&dir.path).join(mailbox::file_name("session-fail"));
@@ -2624,8 +2809,13 @@ mod imp {
             )
             .expect("write session spec");
 
-            let outcome = handle_start_request(&dir.path, "session-no-agent-cmd", &spec_path)
-                .expect("a rejected request is a handled response, not a request-loop error");
+            let outcome = handle_start_request(
+                &dir.path,
+                "session-no-agent-cmd",
+                &spec_path,
+                &SessionIsolation::Unavailable,
+            )
+            .expect("a rejected request is a handled response, not a request-loop error");
             assert!(outcome.is_none(), "a rejected request returns no session");
 
             let response_path =

@@ -38,6 +38,7 @@ use crate::error::{BatonError, Result};
 use crate::events::{
     EventSink, ExchangeEvent, ExchangeMeta, IdentityField, NoopSink, WriterSink, now_ms,
 };
+use crate::identity::process_scope_id;
 use crate::log::{self, Exchange};
 use crate::mailbox::{self, Mailbox, MailboxDaemon, MailboxState, MailboxStatus};
 use crate::message::{MessageEnvelope, MessageKind};
@@ -1889,7 +1890,7 @@ fn build_send_envelope(
     };
     let ts_ms = now_ms();
     let conversation_id = conversation.unwrap_or_else(|| format!("conv-{ts_ms}"));
-    let message_id = format!("{conversation_id}-{ts_ms}-{}", std::process::id());
+    let message_id = format!("{conversation_id}-{ts_ms}-{}", process_scope_id());
     let mut envelope = MessageEnvelope::new(
         message_id,
         conversation_id,
@@ -2429,7 +2430,7 @@ fn select_and_rehydrate(
 /// constraint beyond uniqueness.
 #[cfg(feature = "local")]
 fn new_session_id() -> String {
-    format!("sess-{}-{}", std::process::id(), now_ms())
+    format!("sess-{}-{}", process_scope_id(), now_ms())
 }
 
 /// Mints a per-exchange `message_id` for the single-turn `ask` path.
@@ -2441,7 +2442,7 @@ fn new_session_id() -> String {
 /// distinct `pid` per process; one `ask` exchange per invocation).
 #[cfg(feature = "local")]
 fn new_ask_message_id() -> String {
-    format!("ask-{}-{}", std::process::id(), now_ms())
+    format!("ask-{}-{}", process_scope_id(), now_ms())
 }
 
 /// Testable form of the timed exchange used by the `ask` and session paths.

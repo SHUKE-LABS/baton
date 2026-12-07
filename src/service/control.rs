@@ -13,13 +13,13 @@ use super::admission;
 #[cfg(unix)]
 use super::records::sessions_dir;
 use super::records::{
-    AwaitConfig, SessionRecord, StartResponse, TaskStartResponse,
-    discard_pending_task_start_request, fresh_request_id, fresh_session_id, list_session_records,
-    list_task_record_ids, list_task_records, mark_task_start_rollback, read_session_record,
-    read_task_record, reclaim_stale_requests, remove_session_record, responses_dir, start_channel,
-    take_task_start_response_locked, task_cancel_dir, task_channel, task_start_ack_exists,
-    task_start_response_boundary_exists, task_start_response_id, write_session_record,
-    write_start_response,
+    AwaitConfig, SessionRecord, StartResponse, TaskStartResponse, control_channel,
+    control_responses_dir, discard_pending_task_start_request, fresh_request_id, fresh_session_id,
+    list_session_records, list_task_record_ids, list_task_records, mark_task_start_rollback,
+    read_session_record, read_task_record, reclaim_control_responses, reclaim_stale_requests,
+    remove_session_record, responses_dir, start_channel, take_task_start_response_locked,
+    task_cancel_dir, task_channel, task_start_ack_exists, task_start_response_boundary_exists,
+    task_start_response_id, write_session_record, write_start_response,
 };
 use super::task_tick::{self, Liveness, ServicePlatform, remove_reaped_task_record};
 use super::*;
@@ -35,8 +35,9 @@ use super::imp::{
 #[cfg(unix)]
 use super::imp::{
     process_group_may_exist, recorded_group_signal_proved, recorded_start_identity,
-    session_liveness, signal_group, spawn_serve_child, spawn_start_key_ok, task_execution_liveness,
-    task_execution_liveness_after_retry, wait_while_alive, wait_while_task_alive,
+    session_liveness, signal_group, spawn_serve_child_with_isolation, spawn_start_key_ok,
+    task_execution_liveness, task_execution_liveness_after_retry, wait_while_alive,
+    wait_while_task_alive,
 };
 
 use std::collections::HashMap;
@@ -82,6 +83,13 @@ pub(super) const CONTROL_INFO_FILE: &str = "service.info.json";
 pub(super) const POLL_INTERVAL_MS: u64 = 100;
 /// Bound on how long `Start` waits for a live `Run` to answer.
 pub(super) const START_AWAIT_MS: u64 = 10_000;
+/// Bound on how long a namespace-side status/stop/task request waits for the
+/// host `Run` loop. Stop can consume STOP_GRACE_MS + KILL_GRACE_MS twice
+/// before it writes its response, so this must exceed that whole ladder.
+pub(super) const CONTROL_AWAIT_MS: u64 = 30_000;
+/// Retention for a response whose namespace-side caller disappeared (most
+/// notably when `service stop` stops the session containing its own caller).
+pub(super) const CONTROL_RESPONSE_RETENTION_MS: u64 = 60_000;
 /// Bound on the cooperative `serve --stop` grace before escalating to the
 /// platform's forceful termination (`SIGTERM`/`SIGKILL` on Unix,
 /// `TerminateJobObject` on Windows).
@@ -156,10 +164,20 @@ pub(super) fn run_service<P: ServicePlatform>(
             "could not create control directory {control:?}: {err}"
         ))
     })?;
+    // Probe before taking the live-service lock. Once the lock is held,
+    // clients can observe `service_running:true`; keeping a potentially slow
+    // capability probe outside that window prevents them from racing the
+    // startup reconciliation below.
+    let session_isolation = super::probe_session_isolation();
     let lock = acquire_control_lock(control)?;
     let info = DaemonInfo {
         exe: current_baton_exe()?.display().to_string(),
         version: format!("baton {}", env!("CARGO_PKG_VERSION")),
+        pid_isolation: session_isolation.status().to_string(),
+        pid_isolation_launcher: session_isolation
+            .launcher()
+            .map(|path| path.display().to_string()),
+        pid_namespace: crate::identity::pid_namespace_id(),
     };
     let info_json = serde_json::to_string(&info)
         .map_err(|err| BatonError::Io(format!("could not serialize daemon info: {err}")))?;
@@ -183,6 +201,9 @@ pub(super) fn run_service<P: ServicePlatform>(
     // it exits at once, leaving only a transient stale session record
     // behind (reaped the next time it's inspected).
     reclaim_stale_requests(control)?;
+    // A prior supervisor can have died after claiming a host-control request.
+    // Return it to the pending directory before this instance starts polling.
+    control_channel(control).reclaim_stale()?;
     admission::reclaim_stale_task_requests(control)?;
     drop(_admission);
     let clock = SystemClock;
@@ -223,7 +244,7 @@ pub(super) fn run_service<P: ServicePlatform>(
         // posture `Mailbox::claim_next` takes for a malformed mailbox
         // entry.
         let mut did_work = false;
-        match process_one_request(control) {
+        match process_one_request(control, &session_isolation) {
             Ok(Some((session_id, session))) => {
                 sessions.insert(session_id, session);
                 did_work = true;
@@ -245,14 +266,30 @@ pub(super) fn run_service<P: ServicePlatform>(
                 eprintln!("warning: baton service failed to process a task-start request: {err}");
             }
         }
+        match process_one_control_request::<P>(control) {
+            Ok(Some(())) => {
+                did_work = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("warning: baton service failed to process a host-control request: {err}");
+            }
+        }
+        if let Err(err) = reclaim_control_responses(
+            control,
+            Duration::from_millis(CONTROL_RESPONSE_RETENTION_MS),
+        ) {
+            eprintln!("warning: baton service failed to reclaim host-control responses: {err}");
+        }
         if !did_work {
             std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
         }
     }
 
-    // A subsequent `service_running:false` status must never report a
-    // stale daemon identity from this exited instance.
-    let _ = fs::remove_file(control.join(CONTROL_INFO_FILE));
+    // Keep the last numeric namespace identity as a routing hint for a
+    // client that remains inside a session after this supervisor exits. The
+    // status renderer still gates `daemon` on the live control lock, so this
+    // file is never presented as a live daemon identity after teardown.
     // `service teardown` waits for this lock to be released before it
     // snapshots and stops session records. Waiting for children here would
     // delay that admission barrier while the sessions are still live; the
@@ -730,13 +767,113 @@ pub(super) fn await_start_response(control: &Path, request_id: &str) -> Result<S
 }
 
 /// Claims and handles the next pending start request, if any.
-fn process_one_request(control: &Path) -> Result<Option<(String, SessionHandle)>> {
+fn process_one_request(
+    control: &Path,
+    isolation: &super::SessionIsolation,
+) -> Result<Option<(String, SessionHandle)>> {
     start_channel(control).process_one(|request_id, claimed_path| {
-        let outcome = handle_start_request(control, request_id, claimed_path)?;
+        let outcome = handle_start_request(control, request_id, claimed_path, isolation)?;
         let Some((record, session)) = outcome else {
             return Ok(None);
         };
         Ok(Some((record.id, session)))
+    })
+}
+
+/// The small control protocol used by a client running inside an isolated
+/// session. The request is handled by the host-side `Run` process, where the
+/// durable host PIDs can be probed and signalled safely.
+#[derive(Debug, Serialize, Deserialize)]
+enum ControlRequest {
+    Status {
+        session: Option<String>,
+        pretty: bool,
+    },
+    Stop {
+        session: String,
+        force: bool,
+    },
+    TaskStatus {
+        task: Option<String>,
+        pretty: bool,
+    },
+    TaskCancel {
+        task: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ControlResponse {
+    #[serde(default)]
+    output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl ControlResponse {
+    fn success(output: Vec<u8>) -> Result<Self> {
+        let output = String::from_utf8(output)
+            .map_err(|err| BatonError::Io(format!("host-control output was not UTF-8: {err}")))?;
+        Ok(Self {
+            output,
+            error: None,
+        })
+    }
+
+    fn failure(error: BatonError) -> Self {
+        Self {
+            output: String::new(),
+            error: Some(error.to_string()),
+        }
+    }
+}
+
+/// Claims and handles at most one namespace-side control request. Every
+/// operation deliberately calls a local implementation, never the public
+/// wrapper, so a host-side request cannot recurse back through the channel.
+fn process_one_control_request<P: ServicePlatform>(control: &Path) -> Result<Option<()>> {
+    control_channel(control).process_one(|request_id, claimed_path| {
+        let response = match fs::read_to_string(claimed_path)
+            .map_err(|err| {
+                BatonError::Io(format!(
+                    "could not read host-control request {claimed_path:?}: {err}"
+                ))
+            })
+            .and_then(|data| {
+                serde_json::from_str::<ControlRequest>(&data).map_err(|err| {
+                    BatonError::Decode(format!(
+                        "malformed host-control request {claimed_path:?}: {err}"
+                    ))
+                })
+            }) {
+            Ok(request) => {
+                let mut output = Vec::new();
+                let result = match request {
+                    ControlRequest::Status { session, pretty } => {
+                        execute_status_local(control, session.as_deref(), pretty, &mut output)
+                    }
+                    ControlRequest::Stop { session, force } => {
+                        execute_stop_local(control, &session, force, &mut output)
+                    }
+                    ControlRequest::TaskStatus { task, pretty } => execute_task_status_local::<P>(
+                        control,
+                        task.as_deref(),
+                        pretty,
+                        &mut output,
+                    ),
+                    ControlRequest::TaskCancel { task } => {
+                        execute_task_cancel_local(control, &task, &mut output)
+                    }
+                };
+                match result {
+                    Ok(()) => ControlResponse::success(output)?,
+                    Err(err) => ControlResponse::failure(err),
+                }
+            }
+            Err(err) => ControlResponse::failure(err),
+        };
+        control_channel(control).write_response(request_id, &response, "host-control response")?;
+        Ok(Some(()))
     })
 }
 
@@ -771,6 +908,7 @@ pub(super) fn handle_start_request(
     control: &Path,
     request_id: &str,
     spec_path: &Path,
+    isolation: &super::SessionIsolation,
 ) -> Result<Option<(SessionRecord, SessionHandle)>> {
     let data = fs::read_to_string(spec_path)
         .map_err(|err| BatonError::Io(format!("could not read {spec_path:?}: {err}")))?;
@@ -790,7 +928,7 @@ pub(super) fn handle_start_request(
         );
     }
     let stderr_path = log_dir.join("stderr.log");
-    let mut child = match spawn_serve_child(&spec, &stderr_path) {
+    let mut child = match spawn_serve_child_with_isolation(&spec, &stderr_path, isolation) {
         Ok(child) => child,
         Err(err) => {
             let _ = fs::remove_dir_all(&log_dir);
@@ -864,6 +1002,7 @@ pub(super) fn handle_start_request(
     control: &Path,
     request_id: &str,
     spec_path: &Path,
+    _isolation: &super::SessionIsolation,
 ) -> Result<Option<(SessionRecord, SessionHandle)>> {
     let data = fs::read_to_string(spec_path)
         .map_err(|err| BatonError::Io(format!("could not read {spec_path:?}: {err}")))?;
@@ -1814,6 +1953,16 @@ struct SessionStatusView<'a> {
 struct DaemonInfo {
     exe: String,
     version: String,
+    #[serde(default = "default_pid_isolation")]
+    pid_isolation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid_isolation_launcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid_namespace: Option<u64>,
+}
+
+fn default_pid_isolation() -> String {
+    "unavailable".to_string()
 }
 
 #[derive(Serialize)]
@@ -1834,7 +1983,90 @@ fn read_daemon_info(control: &Path) -> Option<DaemonInfo> {
     serde_json::from_str(&contents).ok()
 }
 
+/// Returns whether this client is in a different PID namespace from the
+/// live or last-known host service. An absent `pid_namespace` is an old
+/// service.info.json, and therefore intentionally preserves the old
+/// direct-launch behavior.
+pub(super) fn control_request_requires_host_proxy(control: &Path) -> bool {
+    let Some(info) = read_daemon_info(control) else {
+        return false;
+    };
+    let Some(host_namespace) = info.pid_namespace else {
+        return false;
+    };
+    crate::identity::pid_namespace_id()
+        .is_some_and(|client_namespace| client_namespace != host_namespace)
+}
+
+fn take_control_response(control: &Path, request_id: &str) -> Result<Option<ControlResponse>> {
+    let path = control_responses_dir(control).join(mailbox::file_name(request_id));
+    let Ok(data) = fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let _ = fs::remove_file(&path);
+    serde_json::from_str(&data).map(Some).map_err(|err| {
+        BatonError::Decode(format!("malformed host-control response {path:?}: {err}"))
+    })
+}
+
+fn await_control_response(control: &Path, request_id: &str) -> Result<ControlResponse> {
+    control_channel(control).await_response(
+        request_id,
+        AwaitConfig::new(
+            CONTROL_AWAIT_MS,
+            POLL_INTERVAL_MS,
+            format!("no live baton service on {control:?}; host-control request was not admitted"),
+            "host-control request",
+        ),
+        || take_control_response(control, request_id),
+        |control| Ok(probe_control(control)? == ControlLiveness::Live),
+        || take_control_response(control, request_id),
+    )
+}
+
+fn submit_control_request(control: &Path, request: &ControlRequest) -> Result<ControlResponse> {
+    let request_id = fresh_request_id();
+    control_channel(control).submit(
+        &request_id,
+        request,
+        |control| Ok(probe_control(control)? == ControlLiveness::Live),
+        |control| {
+            format!("no live baton service on {control:?}; host-control request was not admitted")
+        },
+        "host-control request",
+        || await_control_response(control, &request_id),
+    )
+}
+
+fn write_control_response(response: ControlResponse, mut out: impl Write) -> Result<()> {
+    if let Some(error) = response.error {
+        return Err(BatonError::Io(error));
+    }
+    out.write_all(response.output.as_bytes()).map_err(io_err)
+}
+
 pub(super) fn execute_status(
+    control: &Path,
+    session: Option<&str>,
+    pretty: bool,
+    out: impl Write,
+) -> Result<()> {
+    if control_request_requires_host_proxy(control) {
+        return write_control_response(
+            submit_control_request(
+                control,
+                &ControlRequest::Status {
+                    session: session.map(str::to_string),
+                    pretty,
+                },
+            )?,
+            out,
+        );
+    }
+    execute_status_local(control, session, pretty, out)
+}
+
+fn execute_status_local(
     control: &Path,
     session: Option<&str>,
     pretty: bool,
@@ -1954,6 +2186,27 @@ pub(super) fn execute_stop(
     control: &Path,
     session: &str,
     force: bool,
+    out: impl Write,
+) -> Result<()> {
+    if control_request_requires_host_proxy(control) {
+        return write_control_response(
+            submit_control_request(
+                control,
+                &ControlRequest::Stop {
+                    session: session.to_string(),
+                    force,
+                },
+            )?,
+            out,
+        );
+    }
+    execute_stop_local(control, session, force, out)
+}
+
+fn execute_stop_local(
+    control: &Path,
+    session: &str,
+    force: bool,
     mut out: impl Write,
 ) -> Result<()> {
     let mut admission = AdmissionGuard::acquire(control)?;
@@ -1998,6 +2251,27 @@ struct TaskStatusReport<'a> {
 }
 
 pub(super) fn execute_task_status<P: ServicePlatform>(
+    control: &Path,
+    task: Option<&str>,
+    pretty: bool,
+    out: impl Write,
+) -> Result<()> {
+    if control_request_requires_host_proxy(control) {
+        return write_control_response(
+            submit_control_request(
+                control,
+                &ControlRequest::TaskStatus {
+                    task: task.map(str::to_string),
+                    pretty,
+                },
+            )?,
+            out,
+        );
+    }
+    execute_task_status_local::<P>(control, task, pretty, out)
+}
+
+fn execute_task_status_local<P: ServicePlatform>(
     control: &Path,
     task: Option<&str>,
     pretty: bool,
@@ -2096,7 +2370,22 @@ fn cancel_task_record(control: &Path, record: &TaskRecord) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn execute_task_cancel(control: &Path, task: &str, mut out: impl Write) -> Result<()> {
+pub(super) fn execute_task_cancel(control: &Path, task: &str, out: impl Write) -> Result<()> {
+    if control_request_requires_host_proxy(control) {
+        return write_control_response(
+            submit_control_request(
+                control,
+                &ControlRequest::TaskCancel {
+                    task: task.to_string(),
+                },
+            )?,
+            out,
+        );
+    }
+    execute_task_cancel_local(control, task, out)
+}
+
+fn execute_task_cancel_local(control: &Path, task: &str, mut out: impl Write) -> Result<()> {
     match read_task_record(control, task)? {
         Some(record) => {
             cancel_task_record(control, &record)?;
@@ -2279,6 +2568,11 @@ pub(super) fn stop_session_record_with_wait(
 }
 
 pub(super) fn execute_teardown(control: &Path, force: bool, out: impl Write) -> Result<()> {
+    if control_request_requires_host_proxy(control) {
+        return Err(BatonError::Io(
+            "baton service teardown must run in the host service namespace; use a host tmux, systemd-run --user, or localhost SSH escape hatch".to_string(),
+        ));
+    }
     let mut stderr = std::io::stderr();
     execute_teardown_with_timeout(
         control,
