@@ -2858,6 +2858,557 @@ esac
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Linux-only positive coverage for #396. The ordinary integration matrix
+/// prints a visible skip when this host policy disables unprivileged user
+/// namespaces; the dedicated CI job sets BATON_REQUIRE_PID_ISOLATION=1 and
+/// therefore turns the same condition into a failure.
+#[cfg(target_os = "linux")]
+#[test]
+fn service_pid_namespace_isolation() {
+    struct ChildGuard(Option<std::process::Child>);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let require = std::env::var("BATON_REQUIRE_PID_ISOLATION").ok().as_deref() == Some("1");
+    let probe = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-current-user",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "--kill-child",
+            "true",
+        ])
+        .status();
+    let probe_ok = matches!(probe, Ok(status) if status.success());
+    if !probe_ok && !require {
+        eprintln!(
+            "SKIP service_pid_namespace_isolation: exact unshare PID-namespace probe is unavailable ({probe:?})"
+        );
+        return;
+    }
+    assert!(
+        probe_ok,
+        "BATON_REQUIRE_PID_ISOLATION=1 but exact unshare probe failed: {probe:?}"
+    );
+
+    let root = TempMailbox::new("pid-namespace-isolation");
+    let control = root.path.join("control");
+    let inbox = root.path.join("inbox");
+    let outbox = root.path.join("outbox");
+    let callback_inbox = root.path.join("callback");
+    let ps_file = root.path.join("namespace-ps");
+    let kill_file = root.path.join("namespace-kill");
+    let session_file = root.path.join("session-id");
+    let task_file = root.path.join("task-id");
+    let status_file = root.path.join("namespace-status.json");
+    let status_err_file = root.path.join("namespace-status.err");
+    let task_status_file = root.path.join("namespace-task-status.json");
+    let task_status_err_file = root.path.join("namespace-task-status.err");
+    let task_cancel_file = root.path.join("namespace-task-cancel");
+    let task_cancel_err_file = root.path.join("namespace-task-cancel.err");
+    let git_repo = root.path.join("namespace-git-repo");
+    let git_file = root.path.join("namespace-git");
+    let network_file = root.path.join("namespace-network");
+    let child_file = root.path.join("namespace-child");
+    let trace_file = root.path.join("namespace-trace");
+    let completion_file = root.path.join("namespace-complete");
+    let control_str = control.display().to_string();
+    let baton_path = env!("CARGO_BIN_EXE_baton");
+
+    let sentinel = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn same-user host sentinel");
+    let sentinel_pid = sentinel.id();
+    let _sentinel = ChildGuard(Some(sentinel));
+
+    let run = Command::new(baton_path)
+        .args(["service", "run", "--control", control_str.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn service run");
+    let mut run = ChildGuard(Some(run));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut daemon = None;
+    while std::time::Instant::now() < deadline {
+        let status = Command::new(baton_path)
+            .args(["service", "status", "--control", control_str.as_str()])
+            .output()
+            .expect("read service status");
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&status.stdout)
+            && json["service_running"] == true
+            && json["daemon"].is_object()
+        {
+            daemon = Some(json["daemon"].clone());
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let daemon = daemon.expect("service run did not publish daemon info");
+    assert_eq!(daemon["pid_isolation"], "available");
+    assert!(
+        daemon["pid_isolation_launcher"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).is_absolute()),
+        "available isolation records an absolute launcher path: {daemon}"
+    );
+    assert!(daemon["pid_namespace"].is_u64());
+
+    let start = Command::new(baton_path)
+        .args([
+            "service",
+            "start",
+            "--control",
+            control_str.as_str(),
+            "--inbox",
+            inbox.to_str().unwrap(),
+            "--outbox",
+            outbox.to_str().unwrap(),
+            "--poll-ms",
+            "20",
+            "--agent-cmd",
+            "sh",
+            "--agent-arg",
+            "-c",
+            "--agent-arg",
+            "exec 2> \"${18}\"; PS4='+ $(date +%s.%N) '; set -eux; cat >/dev/null; ps -e -o pid=,comm= > \"$1\"; if kill -0 \"$2\" 2>/dev/null; then echo visible > \"$3\"; else echo hidden > \"$3\"; fi; sleep 60 & child=\"$!\"; kill \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; if kill -0 \"$child\" 2>/dev/null; then echo alive > \"${17}\"; else echo gone > \"${17}\"; fi; mkdir -p \"${14}\"; git -C \"${14}\" init -q; git -C \"${14}\" config user.email namespace@example.invalid; git -C \"${14}\" config user.name namespace; printf 'namespace probe\\n' > \"${14}/probe.txt\"; git -C \"${14}\" add probe.txt; git -C \"${14}\" commit -qm namespace-probe; git -C \"${14}\" rev-parse HEAD > \"${15}\"; if timeout --foreground 30s git ls-remote https://github.com/SHUKE-LABS/baton HEAD > \"${16}\" 2>/dev/null; then :; else echo failed > \"${16}\"; fi; while [ ! -s \"$4\" ] || [ ! -s \"$5\" ]; do sleep 0.1; done; session=\"$(cat \"$4\")\"; task=\"$(cat \"$5\")\"; \"$6\" service status --control \"$7\" --session \"$session\" > \"$8\" 2> \"$9\"; \"$6\" task status --control \"$7\" --task \"$task\" > \"${10}\" 2> \"${11}\"; \"$6\" task cancel --control \"$7\" --task \"$task\" > \"${12}\" 2> \"${13}\"; : > \"${19}\"; \"$6\" service stop --control \"$7\" --session \"$session\"",
+            "--agent-arg",
+            "namespace-agent",
+            "--agent-arg",
+            ps_file.to_str().unwrap(),
+            "--agent-arg",
+            &sentinel_pid.to_string(),
+            "--agent-arg",
+            kill_file.to_str().unwrap(),
+            "--agent-arg",
+            session_file.to_str().unwrap(),
+            "--agent-arg",
+            task_file.to_str().unwrap(),
+            "--agent-arg",
+            baton_path,
+            "--agent-arg",
+            control_str.as_str(),
+            "--agent-arg",
+            status_file.to_str().unwrap(),
+            "--agent-arg",
+            status_err_file.to_str().unwrap(),
+            "--agent-arg",
+            task_status_file.to_str().unwrap(),
+            "--agent-arg",
+            task_status_err_file.to_str().unwrap(),
+            "--agent-arg",
+            task_cancel_file.to_str().unwrap(),
+            "--agent-arg",
+            task_cancel_err_file.to_str().unwrap(),
+            "--agent-arg",
+            git_repo.to_str().unwrap(),
+            "--agent-arg",
+            git_file.to_str().unwrap(),
+            "--agent-arg",
+            network_file.to_str().unwrap(),
+            "--agent-arg",
+            child_file.to_str().unwrap(),
+            "--agent-arg",
+            trace_file.to_str().unwrap(),
+            "--agent-arg",
+            completion_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("start isolated session");
+    assert!(
+        start.status.success(),
+        "isolated service start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let session_id = String::from_utf8_lossy(&start.stdout).trim().to_string();
+    assert!(!session_id.is_empty());
+    std::fs::write(&session_file, &session_id).expect("publish session id to agent");
+
+    let task_start = Command::new(baton_path)
+        .args([
+            "task",
+            "start",
+            "--control",
+            control_str.as_str(),
+            "--session",
+            session_id.as_str(),
+            "--command",
+            "sh",
+            "--arg",
+            "-c",
+            "--arg",
+            "exec sleep 600",
+            "--max-duration-ms",
+            "600000",
+            "--callback-inbox",
+            callback_inbox.to_str().unwrap(),
+        ])
+        .output()
+        .expect("start host task");
+    assert!(
+        task_start.status.success(),
+        "host task start failed: {}",
+        String::from_utf8_lossy(&task_start.stderr)
+    );
+    let task_id = String::from_utf8_lossy(&task_start.stdout)
+        .trim()
+        .to_string();
+    assert!(!task_id.is_empty());
+    std::fs::write(&task_file, &task_id).expect("publish task id to agent");
+
+    let record_path = control.join("sessions").join(format!("{session_id}.json"));
+    let record: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&record_path).expect("read isolated session record"),
+    )
+    .expect("decode isolated session record");
+    let session_pid = record["pid"].as_u64().expect("session host pid") as u32;
+
+    let request = MessageEnvelope::new(
+        "pid-namespace-m1",
+        "pid-namespace-conv",
+        "agent-a",
+        "agent-b",
+        MessageKind::Request,
+        "inspect the process boundary",
+        1_700_000_000_000,
+    );
+    baton::mailbox::deliver_to(&inbox, &request).expect("deliver isolation probe request");
+
+    let session_stderr_file = control
+        .join("sessions")
+        .join(&session_id)
+        .join("stderr.log");
+    let read_diagnostic_file = |path: &Path| {
+        std::fs::read_to_string(path)
+            .map(|contents| {
+                if contents.is_empty() {
+                    "<empty>".to_string()
+                } else {
+                    contents
+                }
+            })
+            .unwrap_or_else(|err| format!("<unavailable: {err}>"))
+    };
+    let isolation_diagnostic = |reason: &str| {
+        format!(
+            "{reason}\nagent trace ({trace_file:?}):\n{}\nsession stderr ({session_stderr_file:?}):\n{}\nservice status stderr ({status_err_file:?}):\n{}\ntask status stderr ({task_status_err_file:?}):\n{}\ntask cancel stderr ({task_cancel_err_file:?}):\n{}",
+            read_diagnostic_file(&trace_file),
+            read_diagnostic_file(&session_stderr_file),
+            read_diagnostic_file(&status_err_file),
+            read_diagnostic_file(&task_status_err_file),
+            read_diagnostic_file(&task_cancel_err_file),
+        )
+    };
+
+    // The probe includes a bounded network check and up to CONTROL_AWAIT_MS for
+    // each namespace-side control request; keep those tails out of a short
+    // marker deadline so a slow but healthy host produces evidence, not a
+    // misleading "status did not return" failure.
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while std::time::Instant::now() < deadline
+        && (!ps_file.is_file()
+            || !kill_file.is_file()
+            || !status_file.is_file()
+            || !task_status_file.is_file()
+            || !task_cancel_file.is_file()
+            || !git_file.is_file()
+            || !network_file.is_file()
+            || !child_file.is_file()
+            || !trace_file.is_file()
+            || !completion_file.is_file())
+    {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        ps_file.is_file()
+            && kill_file.is_file()
+            && status_file.is_file()
+            && task_status_file.is_file()
+            && task_cancel_file.is_file()
+            && git_file.is_file()
+            && network_file.is_file()
+            && child_file.is_file()
+            && trace_file.is_file()
+            && completion_file.is_file(),
+        "{}",
+        isolation_diagnostic("isolated agent did not complete the namespace probe")
+    );
+    let git_revision = std::fs::read_to_string(&git_file).expect("read namespace git revision");
+    assert_eq!(git_revision.trim().len(), 40, "namespace git commit exists");
+    assert!(
+        std::fs::read_to_string(&network_file)
+            .expect("read namespace network result")
+            .lines()
+            .any(|line| line.split_whitespace().count() >= 2),
+        "namespace git-over-https network probe returned no ref"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&child_file)
+            .expect("read namespace child-kill result")
+            .trim(),
+        "gone",
+        "agent can kill its own child"
+    );
+    let ps = std::fs::read_to_string(&ps_file).expect("read namespace ps snapshot");
+    assert!(
+        !ps.lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .any(|pid| pid == sentinel_pid.to_string()),
+        "namespace ps exposed host sentinel {sentinel_pid}: {ps}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&kill_file)
+            .expect("read kill-0 result")
+            .trim(),
+        "hidden"
+    );
+    assert!(
+        std::fs::read_to_string(&status_err_file)
+            .expect("read proxied status stderr")
+            .is_empty()
+    );
+    assert!(
+        std::fs::read_to_string(&task_status_err_file)
+            .expect("read proxied task status stderr")
+            .is_empty()
+    );
+    assert!(
+        std::fs::read_to_string(&task_cancel_err_file)
+            .expect("read proxied task cancel stderr")
+            .is_empty()
+    );
+
+    let namespace_status: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&status_file).expect("read proxied namespace status"),
+    )
+    .expect("proxied namespace status is JSON");
+    assert_eq!(namespace_status["service_running"], true);
+    assert_eq!(namespace_status["daemon"]["pid_isolation"], "available");
+    assert_eq!(namespace_status["sessions"][0]["id"], session_id);
+    assert_eq!(namespace_status["sessions"][0]["liveness"], "live");
+
+    let namespace_task_status_json =
+        std::fs::read_to_string(&task_status_file).expect("read proxied task status");
+    let namespace_task_status: serde_json::Value =
+        serde_json::from_str(&namespace_task_status_json).expect("proxied task status is JSON");
+    assert_eq!(namespace_task_status["tasks"][0]["id"], task_id);
+    let host_task_status = Command::new(baton_path)
+        .args([
+            "task",
+            "status",
+            "--control",
+            control_str.as_str(),
+            "--task",
+            task_id.as_str(),
+        ])
+        .output()
+        .expect("read host-side task status");
+    let host_task_status_stdout = String::from_utf8_lossy(&host_task_status.stdout);
+    let host_task_status_stderr = String::from_utf8_lossy(&host_task_status.stderr);
+    assert_eq!(
+        namespace_task_status["tasks"][0]["liveness"],
+        "live",
+        "proxied task status JSON:\n{namespace_task_status_json}\nhost-side task status (exit {:?}):\n{host_task_status_stdout}\nhost-side task status stderr:\n{host_task_status_stderr}\n{}",
+        host_task_status.status,
+        isolation_diagnostic("proxied task status reported a non-live task")
+    );
+    let task_cancel_output =
+        std::fs::read_to_string(&task_cancel_file).expect("read proxied task cancel");
+    assert!(
+        task_cancel_output.contains("cancelled task"),
+        "proxied task cancel output:\n{task_cancel_output}\n{}",
+        isolation_diagnostic("proxied task cancel did not report a cancellation")
+    );
+
+    let task_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut task_cancelled = false;
+    while std::time::Instant::now() < task_deadline {
+        let status = Command::new(baton_path)
+            .args([
+                "task",
+                "status",
+                "--control",
+                control_str.as_str(),
+                "--task",
+                task_id.as_str(),
+            ])
+            .output()
+            .expect("read cancelled task status");
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&status.stdout)
+            && json["tasks"][0]["state"] == "cancelled"
+        {
+            task_cancelled = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        task_cancelled,
+        "{}",
+        isolation_diagnostic("host task did not reach cancelled state")
+    );
+
+    let stop_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < stop_deadline && process_is_live(session_pid) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !process_is_live(session_pid),
+        "{}",
+        isolation_diagnostic("proxied self-stop left the host session leader alive")
+    );
+    let group_scan = Command::new("ps")
+        .args(["-eo", "pid=,pgid=,state="])
+        .output()
+        .expect("scan stopped session process group");
+    let live_group_member = String::from_utf8_lossy(&group_scan.stdout)
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields.len() == 3).then_some(fields)
+        })
+        .any(|fields| fields[1] == session_pid.to_string() && !fields[2].starts_with('Z'));
+    assert!(
+        !live_group_member,
+        "stopped session process group still has a live member"
+    );
+
+    // A fresh isolated session exercises the separate --force path. The
+    // outer unshare PID is still corroborated, so the host can signal its
+    // process group and prove that no namespace member survives.
+    let force_marker = root.path.join("force-agent-started");
+    let force_inbox = root.path.join("force-inbox");
+    let force_outbox = root.path.join("force-outbox");
+    let force_start = Command::new(baton_path)
+        .args([
+            "service",
+            "start",
+            "--control",
+            control_str.as_str(),
+            "--inbox",
+            force_inbox.to_str().unwrap(),
+            "--outbox",
+            force_outbox.to_str().unwrap(),
+            "--poll-ms",
+            "20",
+            "--agent-cmd",
+            "sh",
+            "--agent-arg",
+            "-c",
+            "--agent-arg",
+            "echo started > \"$1\"; cat >/dev/null; sleep 60",
+            "--agent-arg",
+            "force-agent",
+            "--agent-arg",
+            force_marker.to_str().unwrap(),
+        ])
+        .output()
+        .expect("start force-stop session");
+    assert!(
+        force_start.status.success(),
+        "force service start failed: {}",
+        String::from_utf8_lossy(&force_start.stderr)
+    );
+    let force_session = String::from_utf8_lossy(&force_start.stdout)
+        .trim()
+        .to_string();
+    baton::mailbox::deliver_to(
+        &force_inbox,
+        &MessageEnvelope::new(
+            "pid-namespace-force-m1",
+            "pid-namespace-force-conv",
+            "agent-a",
+            "agent-b",
+            MessageKind::Request,
+            "hold for force stop",
+            1_700_000_000_001,
+        ),
+    )
+    .expect("deliver force-stop request");
+    let force_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < force_deadline && !force_marker.is_file() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        force_marker.is_file(),
+        "force-stop session did not enter agent"
+    );
+    let force_record: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            control
+                .join("sessions")
+                .join(format!("{force_session}.json")),
+        )
+        .expect("read force-stop record"),
+    )
+    .expect("decode force-stop record");
+    let force_pid = force_record["pid"].as_u64().expect("force session pid") as u32;
+    let force_stop = Command::new(baton_path)
+        .args([
+            "service",
+            "stop",
+            "--control",
+            control_str.as_str(),
+            "--session",
+            force_session.as_str(),
+            "--force",
+        ])
+        .output()
+        .expect("force-stop isolated session");
+    assert!(
+        force_stop.status.success(),
+        "force service stop failed: {}",
+        String::from_utf8_lossy(&force_stop.stderr)
+    );
+    let force_reap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < force_reap_deadline && process_is_live(force_pid) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !process_is_live(force_pid),
+        "force stop left session leader alive"
+    );
+    let force_group_scan = Command::new("ps")
+        .args(["-eo", "pid=,pgid=,state="])
+        .output()
+        .expect("scan force-stopped process group");
+    let force_group_live = String::from_utf8_lossy(&force_group_scan.stdout)
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields.len() == 3).then_some(fields)
+        })
+        .any(|fields| fields[1] == force_pid.to_string() && !fields[2].starts_with('Z'));
+    assert!(
+        !force_group_live,
+        "force stop left a live process-group member"
+    );
+
+    let teardown = Command::new(baton_path)
+        .args(["service", "teardown", "--control", control_str.as_str()])
+        .output()
+        .expect("tear down isolation service");
+    assert!(
+        teardown.status.success(),
+        "isolation teardown failed: {}",
+        String::from_utf8_lossy(&teardown.stderr)
+    );
+    let run_status = run.0.as_mut().expect("service child exists").wait();
+    assert!(run_status.expect("wait for service run").success());
+    run.0 = None;
+}
+
 // ---------------------------------------------------------------------------
 // N-party `baton converse-ring` over a static routing registry.
 //

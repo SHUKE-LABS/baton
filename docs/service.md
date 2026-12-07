@@ -39,6 +39,57 @@ without ever sharing a process tree with it.
   not configured with kill-on-close, and their handles are retained until
   `ActiveProcesses == 0`.
 
+## Linux PID namespace isolation
+
+On Linux, `service run` probes once at startup with the exact unprivileged
+launcher command
+`unshare --user --map-current-user --pid --fork --mount-proc --kill-child`.
+The result is immutable for that supervisor lifetime. When it succeeds, each
+new session is launched through the resolved absolute `unshare` path; when it
+fails (or `unshare` is unavailable), sessions use the direct Unix launch path
+unchanged. macOS and Windows always report `unavailable`.
+
+`baton service status` reports the capability on the live daemon:
+`daemon.pid_isolation` is `available` or `unavailable`,
+`daemon.pid_isolation_launcher` is the resolved launcher path when available,
+and `daemon.pid_namespace` is the numeric `/proc/self/ns/pid` identity. This
+belongs in `service status`; the unrelated `baton status` command reports
+mailbox liveness. Older `service.info.json` files without `pid_namespace` keep
+the direct-launch compatibility behavior.
+
+The recorded session PID is the host-side outer `unshare` PID and its existing
+host start identity/process group. `--kill-child` makes a host-side
+`SIGTERM`/`SIGKILL` of that boundary terminate the namespace's PID-1 `serve`
+and its agent tree; `unshare` returns the `serve` status, so normal outcome and
+exit-code recording remain unchanged. Namespace PID 1 is not expected to
+forward ordinary signals itself: the host boundary owns escalation. A
+namespace shutdown also kills every remaining process in that namespace, so
+an agent-spawned detached process cannot outlive its session.
+
+Network and the filesystem remain shared with the host. `--mount-proc` gives
+the session a private process view and also implies a private mount namespace:
+mounts made later on the host do not propagate into an existing session unless
+the application arranges its own propagation. Setuid binaries such as `sudo`
+do not retain their usual privilege behavior inside the unprivileged user
+namespace. Use a host tmux pane, `systemd-run --user`, or localhost SSH when a
+workflow needs host-wide process visibility, later host mounts, or host
+privileges.
+
+While the daemon is live, `service status|stop` and `task status|cancel`
+invoked from inside an isolated session compare the caller's numeric PID
+namespace identity with `daemon.pid_namespace` and submit a host-control
+request when they differ. The host `service run` loop renders status and owns
+all liveness probes, process-group signals, task cancellation, and the
+`SessionStopGuard`; the response is returned to the in-session caller. The
+request wait covers the complete stop/cancel grace ladder. If the host daemon
+cannot answer, the command fails rather than probing a host PID locally.
+`service teardown` and `upgrade` are intentionally host-only because their
+multi-record and installation flows are not proxied. This is a known boundary
+gap: an agent inside a session cannot invoke them and an operator must run
+them outside the session. Host tmux, `systemd-run --user`, and localhost SSH
+are examples of operator paths outside the boundary, not in-session agent
+commands.
+
 ## Control surface
 
 All service and task commands accept an optional `--control <dir>`. When it is
@@ -71,6 +122,12 @@ or isolated control planes. The selected control directory holds:
   `session_id` (the request was admitted) or an `error` (an admission failure
   `run` can name), never both; the `session_id`-only bodies written by older
   versions still parse.
+- `control-requests/` / `control-processing/` / `control-responses/` — the
+  host-control request protocol used by an isolated session for `service
+  status`, `service stop`, `task status`, and `task cancel`. The live `run`
+  loop claims and answers one request at a time using host-side records. A
+  response whose caller disappeared is retained only for a bounded period and
+  is then reclaimed.
 - `sessions/<id>.json` — one durable session record per session (its
   effective spec, real PID, canonical `started_at` string, and on Windows its
   optional Job Object name). On Unix, `sessions/<id>/stderr.log` is the
@@ -169,6 +226,8 @@ baton service teardown [--control <dir>] [--force]
   when `service_running` is `false`, and also when a live daemon's identity
   file is missing or unreadable (e.g. a crash between acquiring the control
   lock and finishing that write); either way `service status` still succeeds.
+  From an isolated session, this report is rendered by the host daemon over
+  the host-control channel, so its session liveness is the host-side truth.
   A session record that fails to parse as JSON
   (e.g. truncated by a crash mid-write) is skipped with a `warning: skipping
   malformed session record ...` line on stderr; the remaining healthy records
@@ -264,6 +323,12 @@ baton service teardown [--control <dir>] [--force]
   target cannot be proved is dropped unsignalled and reported.
   Idempotent, and safe to call whether or not `run` is currently alive (e.g.
   to reap stale records left by a `run` that already crashed).
+
+In an isolated session, `service teardown` and `upgrade` are host-only and
+fail with a host-only diagnostic; they do not probe or signal host PIDs from
+the namespace-local process table. This is a known boundary gap for an
+in-session agent; an operator may use a host tmux pane, `systemd-run --user`,
+or localhost SSH to act outside the boundary.
 
 ### Liveness resolution and safe cleanup
 

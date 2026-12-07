@@ -28,6 +28,7 @@ pub mod config;
 pub mod converse;
 pub mod error;
 pub mod events;
+mod identity;
 pub mod log;
 pub mod mailbox;
 #[cfg(feature = "mat")]
