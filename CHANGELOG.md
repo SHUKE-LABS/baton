@@ -10,6 +10,11 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
+## v0.19.3 (2026-12-07)
+
+### Fixes
+- fix(release): add npm repository metadata for OIDC (#399)
+
 ## v0.19.2 (2026-11-11)
 
 ### Other Changes
