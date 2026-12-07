@@ -3308,12 +3308,18 @@ fn service_pid_namespace_isolation() {
             "-c",
             "--agent-arg",
             "echo started > \"$1\"; cat >/dev/null; sleep 60",
+            "--agent-arg",
             "force-agent",
+            "--agent-arg",
             force_marker.to_str().unwrap(),
         ])
         .output()
         .expect("start force-stop session");
-    assert!(force_start.status.success());
+    assert!(
+        force_start.status.success(),
+        "force service start failed: {}",
+        String::from_utf8_lossy(&force_start.stderr)
+    );
     let force_session = String::from_utf8_lossy(&force_start.stdout)
         .trim()
         .to_string();
