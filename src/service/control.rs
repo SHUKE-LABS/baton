@@ -266,6 +266,10 @@ pub(super) fn run_service<P: ServicePlatform>(
                 eprintln!("warning: baton service failed to process a task-start request: {err}");
             }
         }
+        // Host-control mutations run inline deliberately: the stop/cancel
+        // ladder is bounded, and the namespace-side await is 30 seconds,
+        // which covers the full grace window while keeping record mutation
+        // serialized with the rest of this loop.
         match process_one_control_request::<P>(control) {
             Ok(Some(())) => {
                 did_work = true;
@@ -2570,7 +2574,7 @@ pub(super) fn stop_session_record_with_wait(
 pub(super) fn execute_teardown(control: &Path, force: bool, out: impl Write) -> Result<()> {
     if control_request_requires_host_proxy(control) {
         return Err(BatonError::Io(
-            "baton service teardown must run in the host service namespace; use a host tmux, systemd-run --user, or localhost SSH escape hatch".to_string(),
+            "baton service teardown must be run from the host, outside the session".to_string(),
         ));
     }
     let mut stderr = std::io::stderr();

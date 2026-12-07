@@ -2915,6 +2915,10 @@ fn service_pid_namespace_isolation() {
     let task_status_err_file = root.path.join("namespace-task-status.err");
     let task_cancel_file = root.path.join("namespace-task-cancel");
     let task_cancel_err_file = root.path.join("namespace-task-cancel.err");
+    let git_repo = root.path.join("namespace-git-repo");
+    let git_file = root.path.join("namespace-git");
+    let network_file = root.path.join("namespace-network");
+    let child_file = root.path.join("namespace-child");
     let control_str = control.display().to_string();
     let baton_path = env!("CARGO_BIN_EXE_baton");
 
@@ -2976,21 +2980,43 @@ fn service_pid_namespace_isolation() {
             "--agent-arg",
             "-c",
             "--agent-arg",
-            "cat >/dev/null; ps -e -o pid=,comm= > \"$1\"; if kill -0 \"$2\" 2>/dev/null; then echo visible > \"$3\"; else echo hidden > \"$3\"; fi; while [ ! -s \"$6\" ] || [ ! -s \"$9\" ]; do sleep 0.01; done; session=\"$(cat \"$6\")\"; task=\"$(cat \"$9\")\"; \"$4\" service status --control \"$5\" --session \"$session\" > \"$7\" 2> \"$8\"; \"$4\" task status --control \"$5\" --task \"$task\" > \"${10}\" 2> \"${11}\"; \"$4\" task cancel --control \"$5\" --task \"$task\" > \"${12}\" 2> \"${13}\"; \"$4\" service stop --control \"$5\" --session \"$session\"",
+            "cat >/dev/null; ps -e -o pid=,comm= > \"$1\"; if kill -0 \"$2\" 2>/dev/null; then echo visible > \"$3\"; else echo hidden > \"$3\"; fi; sleep 60 & child=\"$!\"; kill \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; if kill -0 \"$child\" 2>/dev/null; then echo alive > \"$17\"; else echo gone > \"$17\"; fi; git -C \"$14\" init -q; git -C \"$14\" config user.email namespace@example.invalid; git -C \"$14\" config user.name namespace; printf 'namespace probe\\n' > \"$14/probe.txt\"; git -C \"$14\" add probe.txt; git -C \"$14\" commit -qm namespace-probe; git -C \"$14\" rev-parse HEAD > \"$15\"; if git ls-remote https://github.com/SHUKE-LABS/baton HEAD > \"$16\" 2>/dev/null; then :; else echo failed > \"$16\"; fi; while [ ! -s \"$4\" ] || [ ! -s \"$5\" ]; do sleep 0.01; done; session=\"$(cat \"$4\")\"; task=\"$(cat \"$5\")\"; \"$6\" service status --control \"$7\" --session \"$session\" > \"$8\" 2> \"$9\"; \"$6\" task status --control \"$7\" --task \"$task\" > \"${10}\" 2> \"${11}\"; \"$6\" task cancel --control \"$7\" --task \"$task\" > \"${12}\" 2> \"${13}\"; \"$6\" service stop --control \"$7\" --session \"$session\"",
+            "--agent-arg",
             "namespace-agent",
+            "--agent-arg",
             ps_file.to_str().unwrap(),
+            "--agent-arg",
             &sentinel_pid.to_string(),
+            "--agent-arg",
             kill_file.to_str().unwrap(),
-            baton_path,
-            control_str.as_str(),
+            "--agent-arg",
             session_file.to_str().unwrap(),
-            status_file.to_str().unwrap(),
-            status_err_file.to_str().unwrap(),
+            "--agent-arg",
             task_file.to_str().unwrap(),
+            "--agent-arg",
+            baton_path,
+            "--agent-arg",
+            control_str.as_str(),
+            "--agent-arg",
+            status_file.to_str().unwrap(),
+            "--agent-arg",
+            status_err_file.to_str().unwrap(),
+            "--agent-arg",
             task_status_file.to_str().unwrap(),
+            "--agent-arg",
             task_status_err_file.to_str().unwrap(),
+            "--agent-arg",
             task_cancel_file.to_str().unwrap(),
+            "--agent-arg",
             task_cancel_err_file.to_str().unwrap(),
+            "--agent-arg",
+            git_repo.to_str().unwrap(),
+            "--agent-arg",
+            git_file.to_str().unwrap(),
+            "--agent-arg",
+            network_file.to_str().unwrap(),
+            "--agent-arg",
+            child_file.to_str().unwrap(),
         ])
         .output()
         .expect("start isolated session");
@@ -3059,7 +3085,10 @@ fn service_pid_namespace_isolation() {
             || !kill_file.is_file()
             || !status_file.is_file()
             || !task_status_file.is_file()
-            || !task_cancel_file.is_file())
+            || !task_cancel_file.is_file()
+            || !git_file.is_file()
+            || !network_file.is_file()
+            || !child_file.is_file())
     {
         thread::sleep(Duration::from_millis(50));
     }
@@ -3082,6 +3111,22 @@ fn service_pid_namespace_isolation() {
     assert!(
         task_cancel_file.is_file(),
         "isolated task cancel did not return"
+    );
+    let git_revision = std::fs::read_to_string(&git_file).expect("read namespace git revision");
+    assert_eq!(git_revision.trim().len(), 40, "namespace git commit exists");
+    assert!(
+        std::fs::read_to_string(&network_file)
+            .expect("read namespace network result")
+            .lines()
+            .any(|line| line.split_whitespace().count() >= 2),
+        "namespace git-over-https network probe returned no ref"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&child_file)
+            .expect("read namespace child-kill result")
+            .trim(),
+        "gone",
+        "agent can kill its own child"
     );
     let ps = std::fs::read_to_string(&ps_file).expect("read namespace ps snapshot");
     assert!(

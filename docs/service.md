@@ -84,8 +84,11 @@ all liveness probes, process-group signals, task cancellation, and the
 request wait covers the complete stop/cancel grace ladder. If the host daemon
 cannot answer, the command fails rather than probing a host PID locally.
 `service teardown` and `upgrade` are intentionally host-only because their
-multi-record and installation flows are not proxied; run them through one of
-the host escape hatches above.
+multi-record and installation flows are not proxied. This is a known boundary
+gap: an agent inside a session cannot invoke them and an operator must run
+them outside the session. Host tmux, `systemd-run --user`, and localhost SSH
+are examples of operator paths outside the boundary, not in-session agent
+commands.
 
 ## Control surface
 
@@ -322,9 +325,10 @@ baton service teardown [--control <dir>] [--force]
   to reap stale records left by a `run` that already crashed).
 
 In an isolated session, `service teardown` and `upgrade` are host-only and
-fail with an escape-hatch diagnostic; they do not probe or signal host PIDs
-from the namespace-local process table. Run them from a host tmux pane,
-`systemd-run --user`, or localhost SSH.
+fail with a host-only diagnostic; they do not probe or signal host PIDs from
+the namespace-local process table. This is a known boundary gap for an
+in-session agent; an operator may use a host tmux pane, `systemd-run --user`,
+or localhost SSH to act outside the boundary.
 
 ### Liveness resolution and safe cleanup
 

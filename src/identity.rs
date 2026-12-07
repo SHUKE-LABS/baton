@@ -58,12 +58,20 @@ mod tests {
         assert_eq!(parse_pid_namespace_id("pid:[not-a-number]"), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn distinct_namespace_scopes_do_not_share_a_local_pid() {
         let local_pid = 1u128;
         let first = scoped_process_id(Some(100), local_pid as u32);
         let second = scoped_process_id(Some(200), local_pid as u32);
         assert_ne!(first, second);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_scope_falls_back_to_the_local_pid() {
+        assert_eq!(scoped_process_id(Some(100), 7), 7);
+        assert_eq!(scoped_process_id(Some(200), 7), 7);
     }
 
     #[test]

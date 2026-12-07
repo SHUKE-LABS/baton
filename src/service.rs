@@ -339,7 +339,7 @@ pub struct ServiceSnapshot {
 pub fn service_snapshot(control: &Path) -> Result<ServiceSnapshot> {
     if control::control_request_requires_host_proxy(control) {
         return Err(BatonError::Io(
-            "baton upgrade must run in the host service namespace; use a host tmux, systemd-run --user, or localhost SSH escape hatch".to_string(),
+            "baton upgrade must be run from the host, outside the session".to_string(),
         ));
     }
     let live = control::probe_control(control)? == control::ControlLiveness::Live;
@@ -361,7 +361,7 @@ pub fn service_snapshot(control: &Path) -> Result<ServiceSnapshot> {
 pub(crate) fn ensure_host_namespace(control: &Path, operation: &str) -> Result<()> {
     if control::control_request_requires_host_proxy(control) {
         return Err(BatonError::Io(format!(
-            "baton {operation} must run in the host service namespace; use a host tmux, systemd-run --user, or localhost SSH escape hatch"
+            "baton {operation} must be run from the host, outside the session"
         )));
     }
     Ok(())
@@ -934,12 +934,10 @@ mod imp {
         if path.is_absolute() || path.components().count() > 1 {
             return executable_file(path);
         }
-        let Some(path_var) = std::env::var_os("PATH") else {
+        let Some(name) = program.to_str() else {
             return false;
         };
-        std::env::split_paths(&path_var)
-            .map(|directory| directory.join(program))
-            .any(|candidate| executable_file(&candidate))
+        super::find_executable(name).is_some()
     }
 
     #[cfg(target_os = "linux")]
