@@ -107,9 +107,11 @@ link_npm_shim_node_modules() {
 test_npm_platform_matrix_and_staging() (
     set -euo pipefail
     local repo version expected output status host_platform resolved
+    local expected_repository_url package_dir manifest_path valid_manifest
     repo="$(mktemp -d)"
     trap 'rm -rf "${repo}"' EXIT
     version="0.4.25"
+    expected_repository_url='git+https://github.com/SHUKE-LABS/baton.git'
 
     expected="baton
 baton-linux-x64
@@ -133,6 +135,39 @@ baton-win32-x64"
     assert_eq "node bin/baton.js install --silent" \
         "$(node -e 'console.log(require(process.argv[1]).scripts.install)' "${repo}/npm-packages/baton/package.json")" \
         "root npm package install lifecycle script"
+
+    while read -r package_dir; do
+        manifest_path="${repo}/npm-packages/${package_dir}/package.json"
+        assert_eq "${expected_repository_url}" \
+            "$(node -e 'console.log(require(process.argv[1]).repository?.url ?? "")' "${manifest_path}")" \
+            "${package_dir} repository URL"
+    done < <(release_npm_package_directories)
+
+    valid_manifest="${repo}/valid-package.json"
+    cp "${repo}/npm-packages/baton/package.json" "${valid_manifest}"
+    node -e '
+const fs = require("node:fs");
+const path = process.argv[1];
+const manifest = JSON.parse(fs.readFileSync(path, "utf8"));
+delete manifest.repository;
+fs.writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
+' "${repo}/npm-packages/baton/package.json"
+    status=0
+    release_npm_validate_package_set "${version}" "${repo}/npm-packages" >/dev/null 2>&1 || status="$?"
+    assert_rc_nonzero "${status}"
+
+    cp "${valid_manifest}" "${repo}/npm-packages/baton/package.json"
+    node -e '
+const fs = require("node:fs");
+const path = process.argv[1];
+const manifest = JSON.parse(fs.readFileSync(path, "utf8"));
+manifest.repository.url = "git+https://example.invalid/baton.git";
+fs.writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
+' "${repo}/npm-packages/baton/package.json"
+    status=0
+    release_npm_validate_package_set "${version}" "${repo}/npm-packages" >/dev/null 2>&1 || status="$?"
+    assert_rc_nonzero "${status}"
+    cp "${valid_manifest}" "${repo}/npm-packages/baton/package.json"
 
     link_npm_shim_node_modules "${repo}"
     host_platform="$(node -p 'process.platform')"
@@ -183,10 +218,11 @@ platform not supported (linux/ppc64)" "${resolved}" \
 
 test_npm_pack_checksums() (
     set -euo pipefail
-    local repo version package_dir
+    local repo version package_dir package_name tarball manifest_url expected_repository_url
     repo="$(mktemp -d)"
     trap 'rm -rf "${repo}"' EXIT
     version="0.4.25"
+    expected_repository_url='git+https://github.com/SHUKE-LABS/baton.git'
     make_npm_archive_fixture "${repo}" "${version}"
     release_npm_stage_packages "${version}" "${repo}/dist" "${repo}/npm-packages"
 
@@ -199,6 +235,16 @@ test_npm_pack_checksums() (
     (cd "${repo}/npm-tarballs" && release_sha256_check ../npm-SHA256SUMS)
     assert_eq "6" "$(find "${repo}/npm-tarballs" -maxdepth 1 -type f -name '*.tgz' | wc -l | tr -d ' ')" \
         "one npm tarball per package"
+
+    while read -r package_dir; do
+        package_name="$(node -e 'console.log(require(process.argv[1]).name)' "${repo}/npm-packages/${package_dir}/package.json")"
+        tarball="${package_name#@}"
+        tarball="${tarball//\//-}-${version}.tgz"
+        manifest_url="$(tar -xOzf "${repo}/npm-tarballs/${tarball}" package/package.json | \
+            node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).repository.url)')"
+        assert_eq "${expected_repository_url}" "${manifest_url}" \
+            "${package_dir} tarball repository URL"
+    done < <(release_npm_package_directories)
 )
 
 test_npm_publish_path_is_unambiguous() (
@@ -206,6 +252,9 @@ test_npm_publish_path_is_unambiguous() (
     local workflow publish_line repo version tarball path_expr broken_path_expr status output
 
     workflow="${ROOT}/.github/workflows/release.yml"
+    if grep -qE 'NPM_TOKEN|NODE_AUTH_TOKEN' "${workflow}"; then
+        fail "release.yml must not reference npm token authentication"
+    fi
     assert_eq "1" \
         "$(grep -c 'npm publish --access public --ignore-scripts' "${workflow}")" \
         "exactly one npm publish invocation in release.yml"
