@@ -163,6 +163,7 @@ struct PickerModel {
     selected: usize,
     screen: Screen,
     compose_body: String,
+    compose_target: Option<String>,
     notice: Option<String>,
 }
 
@@ -187,6 +188,7 @@ impl PickerModel {
             selected: 0,
             screen: Screen::List,
             compose_body: String::new(),
+            compose_target: None,
             notice: None,
         }
     }
@@ -210,8 +212,11 @@ impl PickerModel {
             .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
         if self.rows.is_empty() {
             self.selected = 0;
-            self.screen = Screen::List;
-            self.compose_body.clear();
+            if self.screen != Screen::Compose {
+                self.screen = Screen::List;
+                self.compose_body.clear();
+                self.compose_target = None;
+            }
         }
         Ok(())
     }
@@ -278,6 +283,7 @@ impl PickerModel {
                 KeyCode::Char('q') => return true,
                 KeyCode::Char('m') => {
                     self.compose_body.clear();
+                    self.compose_target = self.selected_row().map(|row| row.view.id.clone());
                     self.notice = None;
                     self.screen = Screen::Compose;
                 }
@@ -292,6 +298,7 @@ impl PickerModel {
         match code {
             KeyCode::Esc => {
                 self.compose_body.clear();
+                self.compose_target = None;
                 self.notice = None;
                 self.screen = Screen::Tail;
             }
@@ -321,20 +328,29 @@ impl PickerModel {
         match self.send_message(body) {
             Ok(message_id) => {
                 let role = self
-                    .selected_row()
+                    .compose_target
+                    .as_deref()
+                    .and_then(|id| self.rows.iter().find(|row| row.view.id == id))
                     .map(|row| role_name(&row.view).to_string())
                     .unwrap_or_else(|| "selected role".to_string());
                 self.notice = Some(format!("sent {message_id} to {role}"));
             }
             Err(err) => self.notice = Some(format!("send failed: {}", short_error(&err))),
         }
+        self.compose_target = None;
         self.screen = Screen::Tail;
     }
 
     fn send_message(&self, body: String) -> Result<String> {
-        let row = self
-            .selected_row()
+        let target = self
+            .compose_target
+            .as_deref()
             .ok_or_else(|| BatonError::Config("no session is selected".to_string()))?;
+        let row = self
+            .rows
+            .iter()
+            .find(|row| row.view.id == target)
+            .ok_or_else(|| BatonError::Config(format!("session {target} no longer exists")))?;
         let role = row
             .view
             .spec
@@ -1115,6 +1131,51 @@ mod tests {
                 .is_some_and(|notice| notice.contains("has no role"))
         );
         assert!(!roleless_inbox.join("pending").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn vanished_compose_target_fails_without_enqueuing_to_a_neighbor() {
+        let root = temp_root("compose-vanished-target");
+        let target_inbox = root.join("target-inbox");
+        let neighbor_inbox = root.join("neighbor-inbox");
+        let mut model = model_with_row(&root, Some("target"), &target_inbox);
+        open_tail(&mut model);
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+        )));
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+
+        model.rows[0] = SessionRow {
+            view: view(
+                "neighbor",
+                Some("neighbor-role"),
+                &neighbor_inbox.display().to_string(),
+                SessionLiveness::Live,
+            ),
+            state: RowState::Idle,
+            queue_depth: 0,
+            last_activity: None,
+            detail: None,
+        };
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+
+        assert_eq!(model.screen, Screen::Tail);
+        assert!(
+            model
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("session session no longer exists"))
+        );
+        assert!(!target_inbox.join("pending").exists());
+        assert!(!neighbor_inbox.join("pending").exists());
         let _ = fs::remove_dir_all(root);
     }
 
