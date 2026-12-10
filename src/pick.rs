@@ -87,14 +87,9 @@ enum UiEvent {
 
 fn spawn_input_reader(tx: Sender<UiEvent>) {
     thread::spawn(move || {
-        loop {
-            match event::read() {
-                Ok(event) => {
-                    if tx.send(UiEvent::Input(event)).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(event) = event::read() {
+            if tx.send(UiEvent::Input(event)).is_err() {
+                break;
             }
         }
     });
@@ -266,11 +261,7 @@ impl PickerModel {
                 KeyCode::Char('q') => return true,
                 KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-                KeyCode::Enter => {
-                    if self.selected_row().is_some() {
-                        self.screen = Screen::Tail;
-                    }
-                }
+                KeyCode::Enter if self.selected_row().is_some() => self.screen = Screen::Tail,
                 _ => {}
             },
             Screen::Tail => match key.code {
