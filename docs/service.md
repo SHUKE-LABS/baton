@@ -156,6 +156,7 @@ baton service start [--control <dir>] --inbox <dir> --outbox <dir> [--poll-ms <n
                      [--agent-batch-max <n>] [--agent-input body|batch-json]]
                     [--role <name>] [--registry <path>]
 baton service status [--control <dir>] [--session <id>]
+baton pick [--control <dir>]
 baton service outcome [--control <dir>] --session <id>
 baton service stop [--control <dir>] --session <id> [--force]
 baton service teardown [--control <dir>] [--force]
@@ -246,6 +247,29 @@ baton service teardown [--control <dir>] [--force]
   invoking `ps`, so `lstart` remains comparable when the supervisor and
   client inherit different locale or time-zone settings. `lstart` is
   second-granular and is a BSD/procps extension rather than a POSIX interface.
+- **`baton pick`** opens a read-only native terminal picker for the same durable
+  session records. It uses the default control directory described above unless
+  `--control` is supplied. `↑`/`↓` and `j`/`k` move the selection; `Enter` opens
+  a bounded tail, `Esc` returns to the list, and `q`/`Ctrl-C` exits. The list
+  shows the session role, id, queue depth, and best-effort last activity. Its
+  `busy` state means a live service process and live mailbox daemon have a
+  claim; `idle` means both are live with no claim. `failed` is explicit and
+  fail-closed: it covers dead or unresolved service liveness, a stale claim,
+  an absent mailbox daemon, a mailbox probe error, or a non-zero serve worker
+  error streak.
+
+  The tail reads the newest per-role JSONL trail, persisted external-agent
+  stderr, and the service session's captured stderr on Unix. A missing source
+  is skipped and a torn final JSONL line is tolerated; on Windows the
+  Unix-only service-stderr source is simply unavailable. Refreshes are driven
+  by the terminal and `notify`'s native filesystem watcher, with no idle timer
+  or busy polling. The picker does not create mailbox lockfiles: status probes
+  an existing `serve.lock` only, so inspecting an absent mailbox remains
+  side-effect free. It never sends, stops, or otherwise mutates a session.
+
+  Process liveness is the host-side service truth. Because a Linux PID
+  namespace cannot safely inspect the host PIDs in the records, `baton pick`
+  refuses to run from inside an isolated service session; use a host terminal.
 - **`service outcome --session <id>`** prints the session's serve outcome
   summary as one JSON document (`"schema": "baton.serve-outcome/v1"`), so a
   client learns worker health without re-parsing the outbox archive. The

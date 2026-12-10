@@ -68,9 +68,7 @@
 use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Command as ProbeCommand, Stdio as ProbeStdio};
 
@@ -334,6 +332,54 @@ pub struct ServiceSnapshot {
     pub active_sessions: Vec<String>,
 }
 
+/// The process identity result shared by `service status` and read-only
+/// consumers such as `baton pick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionLiveness {
+    /// The recorded process still has the identity it had at admission.
+    Live,
+    /// The recorded process is gone.
+    Dead,
+    /// A process occupies the recorded identity, but Baton cannot prove it is
+    /// the admitted process.
+    Unresolved,
+}
+
+impl SessionLiveness {
+    pub(crate) fn is_live(self) -> bool {
+        self == Self::Live
+    }
+}
+
+/// A durable service-session view. It contains only persisted configuration and
+/// liveness; callers decide how to render or combine it with mailbox state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionView {
+    pub(crate) id: String,
+    pub(crate) pid: u32,
+    pub(crate) spec: SessionSpec,
+    pub(crate) liveness: SessionLiveness,
+    /// Unix session stderr when the platform captures it; absent on Windows
+    /// and other hosts without a durable service-stderr path.
+    pub(crate) stderr_path: Option<PathBuf>,
+}
+
+/// Lists managed sessions using the same record/liveness mapping as
+/// `service status`. The caller must enforce any host-namespace policy before
+/// invoking this read model.
+#[cfg(any(unix, windows))]
+pub(crate) fn list_session_views(control: &Path) -> Result<Vec<SessionView>> {
+    control::session_views(control, None)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn list_session_views(_control: &Path) -> Result<Vec<SessionView>> {
+    Err(BatonError::Io(
+        "baton pick requires a supported host (Linux, macOS, or Windows)".to_string(),
+    ))
+}
+
 /// Probes `control` without signalling or changing any record.
 #[cfg(any(unix, windows))]
 pub fn service_snapshot(control: &Path) -> Result<ServiceSnapshot> {
@@ -343,9 +389,9 @@ pub fn service_snapshot(control: &Path) -> Result<ServiceSnapshot> {
         ));
     }
     let live = control::probe_control(control)? == control::ControlLiveness::Live;
-    let active_sessions = records::list_session_records(control)?
+    let active_sessions = list_session_views(control)?
         .into_iter()
-        .filter(|record| control::is_session_alive(record) != task_tick::Liveness::Dead)
+        .filter(|record| record.liveness != SessionLiveness::Dead)
         .map(|record| record.id)
         .collect();
     Ok(ServiceSnapshot {

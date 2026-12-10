@@ -50,6 +50,7 @@ use crate::participant::LocalParticipant;
 use crate::participant::{
     AgentInputMode, ExternalAgentParticipant, MailboxParticipant, OutputAdapter, Participant,
 };
+use crate::pick;
 use crate::registry::Registry;
 use crate::roles::{Identity, RolesHome};
 use crate::service::{self, SessionSpec};
@@ -121,6 +122,9 @@ pub const USAGE: &str = concat!(
     "\n",
     "baton role show <name>\n",
     "    Print one role's resolved identity.\n",
+    "\n",
+    "baton pick [--control <dir>]\n",
+    "    Browse managed service sessions and view a read-only role log tail.\n",
     "\n",
     "baton service run [--control <dir>] [--task-retention <duration>]\n",
     "    Run the service control-plane loop.\n",
@@ -389,6 +393,8 @@ enum Command {
     /// Print a role's effective resolved identity — each value and the layer it
     /// came from (`flag`/`env`/`role`/`defaults`/`default`).
     RoleShow { name: String },
+    /// Browse managed service sessions in a read-only terminal picker.
+    Pick { control: Option<String> },
     /// A host-owned `baton service` supervisor invocation — see
     /// [`crate::service`].
     Service(service::ServiceCommand),
@@ -1045,6 +1051,7 @@ pub fn run() -> Result<()> {
             let stdout = std::io::stdout();
             execute_role_show(&name, &identity, stdout.lock())
         }
+        Command::Pick { control } => pick::run(control),
         Command::Service(cmd) => {
             let stdout = std::io::stdout();
             service::execute_service(cmd, pretty, stdout.lock())
@@ -2683,6 +2690,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "log" => parse_log(iter),
         "roles" => parse_roles(iter),
         "role" => parse_role(iter),
+        "pick" => parse_pick(iter),
         "service" => parse_service(iter),
         "task" => parse_task(iter),
         "upgrade" => parse_upgrade(iter),
@@ -2696,6 +2704,28 @@ fn parse_roles<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<Command
         return Err(usage(&format!("roles takes no arguments, got {arg:?}")));
     }
     Ok(Command::Roles)
+}
+
+/// Parses `baton pick [--control <dir>]`.
+fn parse_pick<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<Command> {
+    let mut control = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--control" => {
+                control = Some(
+                    iter.next()
+                        .cloned()
+                        .ok_or_else(|| usage("--control requires a value"))?,
+                );
+            }
+            value if value.starts_with("--control=") => {
+                control = Some(value["--control=".len()..].to_string());
+            }
+            other => return Err(usage(&format!("unexpected argument {other:?}"))),
+        }
+    }
+    let control = optional_dir(control, "--control")?;
+    Ok(Command::Pick { control })
 }
 
 /// Parses `baton role show <name>`.
@@ -6576,6 +6606,28 @@ mod tests {
         );
         assert!(matches!(
             parse_args(&argv(&["roles", "extra"])).unwrap_err(),
+            BatonError::Usage(_)
+        ));
+    }
+
+    #[test]
+    fn parse_pick_accepts_optional_control_and_rejects_extra_flags() {
+        assert_eq!(
+            parse_args(&argv(&["pick"])).expect("parses"),
+            Command::Pick { control: None }
+        );
+        assert_eq!(
+            parse_args(&argv(&["pick", "--control=/tmp/ctl"])).expect("parses"),
+            Command::Pick {
+                control: Some("/tmp/ctl".to_string())
+            }
+        );
+        assert!(matches!(
+            parse_args(&argv(&["pick", "--control"])).unwrap_err(),
+            BatonError::Usage(_)
+        ));
+        assert!(matches!(
+            parse_args(&argv(&["pick", "--bogus"])).unwrap_err(),
             BatonError::Usage(_)
         ));
     }

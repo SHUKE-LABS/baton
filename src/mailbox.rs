@@ -416,6 +416,17 @@ fn open_lock_file(root: &Path) -> std::io::Result<File> {
         .open(root.join(LOCK_FILE))
 }
 
+/// Opens an existing mailbox lock without creating a new root or lockfile.
+/// Read-only status consumers use this variant so inspecting an address that
+/// has never been served remains side-effect free.
+fn open_existing_lock_file(root: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(false)
+        .open(root.join(LOCK_FILE))
+}
+
 /// Attempts to acquire the single-instance lock with a bounded retry, returning
 /// whether it was acquired.
 ///
@@ -552,7 +563,7 @@ pub fn status(root: impl AsRef<Path>, max_runtime: Duration) -> Result<MailboxSt
 /// Like the lock itself, the verdict is **per-host**: on an NFS/network
 /// filesystem another host's daemon is invisible.
 fn daemon_live(root: &Path) -> Result<bool> {
-    let lock = match open_lock_file(root) {
+    let lock = match open_existing_lock_file(root) {
         Ok(lock) => lock,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
@@ -1765,11 +1776,16 @@ mod tests {
     fn status_on_absent_mailbox_is_idle_empty() {
         let dir = TempDir::new("status-absent");
         let root = dir.path.join("never-served");
+        fs::create_dir_all(&root).expect("create absent mailbox root");
         let s = status(&root, GENEROUS).expect("absent mailbox is not an error");
         assert_eq!(s.state, MailboxState::IdleDone);
         assert_eq!(s.queue_depth, 0);
         assert_eq!(s.claim_age_ms, None);
         assert_eq!(s.daemon, MailboxDaemon::Absent);
+        assert!(
+            !root.join(LOCK_FILE).exists(),
+            "read-only status must not create a mailbox lock in an existing root"
+        );
     }
 
     /// A starting `serve` out-waits a momentary lock probe: while an

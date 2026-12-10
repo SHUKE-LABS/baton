@@ -37,6 +37,7 @@ pub mod message;
 pub mod model;
 pub mod outcome;
 pub mod participant;
+pub mod pick;
 pub mod registry;
 pub mod roles;
 pub mod service;

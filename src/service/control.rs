@@ -1937,6 +1937,48 @@ pub(super) fn session_logs_dir(control: &Path, session_id: &str) -> std::path::P
     sessions_dir(control).join(session_id)
 }
 
+fn public_liveness(liveness: Liveness) -> SessionLiveness {
+    match liveness {
+        Liveness::Live => SessionLiveness::Live,
+        Liveness::Dead => SessionLiveness::Dead,
+        Liveness::Unresolved => SessionLiveness::Unresolved,
+    }
+}
+
+/// Builds the durable session read model used by both `service status` and
+/// read-only picker consumers. Keeping the record enumeration and process
+/// identity probe here prevents a second caller from drifting from the
+/// service-status safety rules.
+pub(super) fn session_views(control: &Path, session: Option<&str>) -> Result<Vec<SessionView>> {
+    let records = match session {
+        Some(id) => read_session_record(control, id)?.into_iter().collect(),
+        None => list_session_records(control)?,
+    };
+    Ok(records
+        .into_iter()
+        .map(|record| {
+            let liveness = public_liveness(is_session_alive(&record));
+            let stderr_path = {
+                #[cfg(unix)]
+                {
+                    Some(std::path::PathBuf::from(&record.stderr_path))
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            };
+            SessionView {
+                id: record.id,
+                pid: record.pid,
+                spec: record.spec,
+                liveness,
+                stderr_path,
+            }
+        })
+        .collect())
+}
+
 // -- CLI-facing operations ---------------------------------------------
 
 #[derive(Serialize)]
@@ -1944,10 +1986,10 @@ struct SessionStatusView<'a> {
     id: &'a str,
     pid: u32,
     live: bool,
-    liveness: Liveness,
+    liveness: SessionLiveness,
     inbox: &'a str,
     #[cfg(unix)]
-    stderr_path: &'a str,
+    stderr_path: String,
 }
 
 /// A live daemon's self-recorded identity, written by [`run_service`] into
@@ -2078,23 +2120,21 @@ fn execute_status_local(
 ) -> Result<()> {
     let service_running = probe_control(control)? == ControlLiveness::Live;
     let daemon = service_running.then(|| read_daemon_info(control)).flatten();
-    let records = match session {
-        Some(id) => read_session_record(control, id)?.into_iter().collect(),
-        None => list_session_records(control)?,
-    };
+    let records = session_views(control, session)?;
     let sessions = records
         .iter()
-        .map(|record| {
-            let liveness = is_session_alive(record);
-            SessionStatusView {
-                id: &record.id,
-                pid: record.pid,
-                live: liveness.is_live(),
-                liveness,
-                inbox: &record.spec.inbox,
-                #[cfg(unix)]
-                stderr_path: &record.stderr_path,
-            }
+        .map(|record| SessionStatusView {
+            id: &record.id,
+            pid: record.pid,
+            live: record.liveness.is_live(),
+            liveness: record.liveness,
+            inbox: &record.spec.inbox,
+            #[cfg(unix)]
+            stderr_path: record
+                .stderr_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
         })
         .collect();
     let view = ServiceStatusView {
