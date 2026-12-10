@@ -1,8 +1,10 @@
-//! Read-only terminal picker for service-managed sessions.
+//! Terminal picker for service-managed sessions.
 //!
 //! The picker owns no service or mailbox handles. It takes point-in-time
 //! snapshots of the durable service registry, then waits for terminal or
-//! filesystem events before taking another one.
+//! filesystem events before taking another one. Session inspection does not
+//! mutate service state; an explicit operator action can enqueue a message for
+//! the selected role through its existing mailbox.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -21,6 +23,7 @@ use crossterm::terminal::{
 };
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::cli::{SendSource, build_send_envelope};
 use crate::error::{BatonError, Result};
 use crate::log::{self, Outcome};
 use crate::mailbox::{self, MailboxDaemon, MailboxState};
@@ -124,6 +127,7 @@ fn terminal_error(action: &str, err: impl std::fmt::Display) -> BatonError {
 enum Screen {
     List,
     Tail,
+    Compose,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +162,9 @@ struct PickerModel {
     rows: Vec<SessionRow>,
     selected: usize,
     screen: Screen,
+    compose_body: String,
+    compose_target: Option<String>,
+    notice: Option<String>,
 }
 
 fn row_state(
@@ -180,6 +187,9 @@ impl PickerModel {
             rows: Vec::new(),
             selected: 0,
             screen: Screen::List,
+            compose_body: String::new(),
+            compose_target: None,
+            notice: None,
         }
     }
 
@@ -202,7 +212,11 @@ impl PickerModel {
             .unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
         if self.rows.is_empty() {
             self.selected = 0;
-            self.screen = Screen::List;
+            if self.screen != Screen::Compose {
+                self.screen = Screen::List;
+                self.compose_body.clear();
+                self.compose_target = None;
+            }
         }
         Ok(())
     }
@@ -267,16 +281,102 @@ impl PickerModel {
             Screen::Tail => match key.code {
                 KeyCode::Esc => self.screen = Screen::List,
                 KeyCode::Char('q') => return true,
+                KeyCode::Char('m') => {
+                    self.compose_body.clear();
+                    self.compose_target = self.selected_row().map(|row| row.view.id.clone());
+                    self.notice = None;
+                    self.screen = Screen::Compose;
+                }
                 _ => {}
             },
+            Screen::Compose => self.handle_compose_key(key.code, key.modifiers),
         }
         false
+    }
+
+    fn handle_compose_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        match code {
+            KeyCode::Esc => {
+                self.compose_body.clear();
+                self.compose_target = None;
+                self.notice = None;
+                self.screen = Screen::Tail;
+            }
+            KeyCode::Enter => self.send_composed(),
+            KeyCode::Backspace => {
+                self.compose_body.pop();
+                self.notice = None;
+            }
+            KeyCode::Char(character)
+                if !modifiers.contains(KeyModifiers::CONTROL)
+                    && !modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.compose_body.push(character);
+                self.notice = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn send_composed(&mut self) {
+        if self.compose_body.trim().is_empty() {
+            self.notice = Some("message must not be empty".to_string());
+            return;
+        }
+
+        let body = std::mem::take(&mut self.compose_body);
+        match self.send_message(body) {
+            Ok(message_id) => {
+                let role = self
+                    .compose_target
+                    .as_deref()
+                    .and_then(|id| self.rows.iter().find(|row| row.view.id == id))
+                    .map(|row| role_name(&row.view).to_string())
+                    .unwrap_or_else(|| "selected role".to_string());
+                self.notice = Some(format!("sent {message_id} to {role}"));
+            }
+            Err(err) => self.notice = Some(format!("send failed: {}", short_error(&err))),
+        }
+        self.compose_target = None;
+        self.screen = Screen::Tail;
+    }
+
+    fn send_message(&self, body: String) -> Result<String> {
+        let target = self
+            .compose_target
+            .as_deref()
+            .ok_or_else(|| BatonError::Config("no session is selected".to_string()))?;
+        let row = self
+            .rows
+            .iter()
+            .find(|row| row.view.id == target)
+            .ok_or_else(|| BatonError::Config(format!("session {target} no longer exists")))?;
+        let role = row
+            .view
+            .spec
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+            .ok_or_else(|| BatonError::Config("selected session has no role".to_string()))?
+            .to_string();
+        let inbox = PathBuf::from(&row.view.spec.inbox);
+        let mut envelope = build_send_envelope(
+            &SendSource::Body(body),
+            Some(role),
+            Some("operator".to_string()),
+            None,
+            None,
+        )?;
+        envelope.origin = Some("operator".to_string());
+        mailbox::send_to(inbox, &envelope, true)
     }
 
     fn move_selection(&mut self, delta: isize) {
         if self.rows.is_empty() {
             return;
         }
+        self.notice = None;
         let last = self.rows.len() - 1;
         self.selected = if delta.is_negative() {
             self.selected.saturating_sub(delta.unsigned_abs())
@@ -314,6 +414,7 @@ impl PickerModel {
         let mut lines = match self.screen {
             Screen::List => self.render_list(height),
             Screen::Tail => self.render_tail(height),
+            Screen::Compose => self.render_compose(height),
         };
         lines.truncate(height.saturating_sub(1) as usize);
         let mut frame = String::new();
@@ -337,7 +438,7 @@ impl PickerModel {
 
     fn render_list(&self, height: u16) -> Vec<String> {
         let mut lines = vec![
-            "baton pick  —  managed sessions (read-only)".to_string(),
+            "baton pick  —  managed sessions".to_string(),
             format!(
                 "{}  ↑/↓ or j/k select  Enter tail  q quit",
                 self.control.display()
@@ -390,10 +491,32 @@ impl PickerModel {
         let role = role_name(&row.view);
         let mut lines = vec![
             format!("baton pick  —  {role} / {}", row.view.id),
-            "Esc back to list  q quit  (read-only tail; files update on events)".to_string(),
+            "Esc list  m message  q quit  (live tail; files update on events)".to_string(),
             String::new(),
         ];
+        if let Some(notice) = &self.notice {
+            lines.push(format!("status: {notice}"));
+            lines.push(String::new());
+        }
         lines.extend(build_tail(row, &self.home));
+        lines.truncate((height as usize).saturating_sub(1));
+        lines
+    }
+
+    fn render_compose(&self, height: u16) -> Vec<String> {
+        let Some(row) = self.selected_row() else {
+            return vec!["No session selected.  Esc cancels the message.".to_string()];
+        };
+        let role = role_name(&row.view);
+        let mut lines = vec![
+            format!("baton pick  —  {role} / {}", row.view.id),
+            "Enter send  Esc cancel  Ctrl-C/Ctrl-Q quit".to_string(),
+            String::new(),
+            format!("message: {}", self.compose_body),
+        ];
+        if let Some(notice) = &self.notice {
+            lines.push(format!("error: {notice}"));
+        }
         lines.truncate((height as usize).saturating_sub(1));
         lines
     }
@@ -662,6 +785,7 @@ fn existing_watch_path(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::MessageKind;
     use crate::service::SessionSpec;
     use crossterm::event::KeyEvent;
 
@@ -804,6 +928,31 @@ mod tests {
         }
     }
 
+    fn model_with_row(root: &Path, role: Option<&str>, inbox: &Path) -> PickerModel {
+        let mut model = PickerModel::new(root.join("control"), home_at(root));
+        model.rows.push(SessionRow {
+            view: view(
+                "session",
+                role,
+                &inbox.display().to_string(),
+                SessionLiveness::Live,
+            ),
+            state: RowState::Idle,
+            queue_depth: 0,
+            last_activity: None,
+            detail: None,
+        });
+        model
+    }
+
+    fn open_tail(model: &mut PickerModel) {
+        assert!(!model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ))));
+        assert_eq!(model.screen, Screen::Tail);
+    }
+
     #[test]
     fn mailbox_and_service_state_map_to_busy_idle_or_failed() {
         assert_eq!(
@@ -872,6 +1021,200 @@ mod tests {
             KeyCode::Char('c'),
             KeyModifiers::CONTROL,
         ))));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compose_treats_q_j_k_as_text_and_esc_returns_to_tail() {
+        let root = temp_root("compose-keys");
+        let inbox = root.join("inbox");
+        let mut model = model_with_row(&root, Some("role"), &inbox);
+        open_tail(&mut model);
+
+        assert!(!model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+        ))));
+        assert_eq!(model.screen, Screen::Compose);
+        for character in ['q', 'j', 'k'] {
+            assert!(!model.handle_input(Event::Key(KeyEvent::new(
+                KeyCode::Char(character),
+                KeyModifiers::NONE,
+            ))));
+        }
+        assert_eq!(model.compose_body, "qjk");
+        assert!(!model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Backspace,
+            KeyModifiers::NONE,
+        ))));
+        assert_eq!(model.compose_body, "qj");
+
+        assert!(!model.handle_input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))));
+        assert_eq!(model.screen, Screen::Tail);
+        assert!(model.compose_body.is_empty());
+        assert!(model.notice.is_none());
+
+        assert!(model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        ))));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn empty_message_stays_in_compose_and_does_not_enqueue() {
+        let root = temp_root("compose-empty");
+        let inbox = root.join("inbox");
+        let mut model = model_with_row(&root, Some("role"), &inbox);
+        open_tail(&mut model);
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+        )));
+
+        assert!(!model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ))));
+        assert_eq!(model.screen, Screen::Compose);
+        assert_eq!(model.notice.as_deref(), Some("message must not be empty"));
+        assert!(!inbox.join("pending").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dead_and_roleless_messages_show_inline_errors_without_enqueue() {
+        let root = temp_root("compose-errors");
+        let dead_inbox = root.join("dead-inbox");
+        let mut dead = model_with_row(&root, Some("dead"), &dead_inbox);
+        open_tail(&mut dead);
+        dead.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+        )));
+        dead.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        dead.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(dead.screen, Screen::Tail);
+        assert!(
+            dead.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("send failed"))
+        );
+        assert!(!dead_inbox.join("pending").exists());
+
+        let roleless_inbox = root.join("roleless-inbox");
+        let mut roleless = model_with_row(&root, None, &roleless_inbox);
+        open_tail(&mut roleless);
+        roleless.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+        )));
+        roleless.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        roleless.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(roleless.screen, Screen::Tail);
+        assert!(
+            roleless
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("has no role"))
+        );
+        assert!(!roleless_inbox.join("pending").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn vanished_compose_target_fails_without_enqueuing_to_a_neighbor() {
+        let root = temp_root("compose-vanished-target");
+        let target_inbox = root.join("target-inbox");
+        let neighbor_inbox = root.join("neighbor-inbox");
+        let mut model = model_with_row(&root, Some("target"), &target_inbox);
+        open_tail(&mut model);
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+        )));
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+
+        model.rows[0] = SessionRow {
+            view: view(
+                "neighbor",
+                Some("neighbor-role"),
+                &neighbor_inbox.display().to_string(),
+                SessionLiveness::Live,
+            ),
+            state: RowState::Idle,
+            queue_depth: 0,
+            last_activity: None,
+            detail: None,
+        };
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+
+        assert_eq!(model.screen, Screen::Tail);
+        assert!(
+            model
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("session session no longer exists"))
+        );
+        assert!(!target_inbox.join("pending").exists());
+        assert!(!neighbor_inbox.join("pending").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn compose_delivers_operator_envelope_to_live_role() {
+        let root = temp_root("compose-send");
+        let inbox = root.join("inbox");
+        let live = mailbox::Mailbox::open(&inbox).expect("stub participant holds mailbox");
+        let mut model = model_with_row(&root, Some("reviewer"), &inbox);
+        open_tail(&mut model);
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+        )));
+        for character in "hello qjk".chars() {
+            model.handle_input(Event::Key(KeyEvent::new(
+                KeyCode::Char(character),
+                KeyModifiers::NONE,
+            )));
+        }
+        model.handle_input(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+
+        assert_eq!(model.screen, Screen::Tail);
+        let notice = model.notice.as_deref().expect("delivery receipt");
+        assert!(notice.starts_with("sent "), "receipt: {notice}");
+        assert!(notice.contains("reviewer"), "receipt: {notice}");
+        let claimed = live
+            .claim_next()
+            .expect("claim composed message")
+            .expect("one composed message");
+        assert_eq!(claimed.request.kind, MessageKind::Request);
+        assert_eq!(claimed.request.body, "hello qjk");
+        assert_eq!(claimed.request.from, "operator");
+        assert_eq!(claimed.request.to, "reviewer");
+        assert_eq!(claimed.request.origin.as_deref(), Some("operator"));
+        drop(live);
         let _ = fs::remove_dir_all(root);
     }
 

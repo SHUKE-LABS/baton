@@ -247,11 +247,14 @@ baton service teardown [--control <dir>] [--force]
   invoking `ps`, so `lstart` remains comparable when the supervisor and
   client inherit different locale or time-zone settings. `lstart` is
   second-granular and is a BSD/procps extension rather than a POSIX interface.
-- **`baton pick`** opens a read-only native terminal picker for the same durable
-  session records. It uses the default control directory described above unless
+- **`baton pick`** opens a native terminal picker for the same durable session
+  records. It uses the default control directory described above unless
   `--control` is supplied. `↑`/`↓` and `j`/`k` move the selection; `Enter` opens
-  a bounded tail, `Esc` returns to the list, and `q`/`Ctrl-C` exits. The list
-  shows the session role, id, queue depth, and best-effort last activity. Its
+  a bounded tail, `m` opens a one-line operator message prompt, `Enter` sends,
+  and `Esc` cancels composition or returns to the list. `q` exits outside
+  composition, `Ctrl-C` or `Ctrl-Q` always exits, and inside composition `q` is
+  message text. The list shows the session role, id, queue depth, and best-effort
+  last activity. Its
   `busy` state means a live service process and live mailbox daemon have a
   claim; `idle` means both are live with no claim. `failed` is explicit and
   fail-closed: it covers dead or unresolved service liveness, a stale claim,
@@ -265,7 +268,10 @@ baton service teardown [--control <dir>] [--force]
   by the terminal and `notify`'s native filesystem watcher, with no idle timer
   or busy polling. The picker does not create mailbox lockfiles: status probes
   an existing `serve.lock` only, so inspecting an absent mailbox remains
-  side-effect free. It never sends, stops, or otherwise mutates a session.
+  side-effect free. A confirmed message is the explicit mutation: it uses the
+  existing mailbox send path and requires the selected role's live daemon;
+  dead, unknown, or role-less destinations show an inline error and leave the
+  picker running.
 
   Process liveness is the host-side service truth. Because a Linux PID
   namespace cannot safely inspect the host PIDs in the records, `baton pick`
