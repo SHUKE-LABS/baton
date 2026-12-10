@@ -124,7 +124,7 @@ pub const USAGE: &str = concat!(
     "    Print one role's resolved identity.\n",
     "\n",
     "baton pick [--control <dir>]\n",
-    "    Browse managed service sessions and view a read-only role log tail.\n",
+    "    Browse managed service sessions, view a live role log tail, and send an operator message.\n",
     "\n",
     "baton service run [--control <dir>] [--task-retention <duration>]\n",
     "    Run the service control-plane loop.\n",
@@ -393,7 +393,8 @@ enum Command {
     /// Print a role's effective resolved identity — each value and the layer it
     /// came from (`flag`/`env`/`role`/`defaults`/`default`).
     RoleShow { name: String },
-    /// Browse managed service sessions in a read-only terminal picker.
+    /// Browse managed service sessions in a terminal picker with live role tails
+    /// and operator message sending.
     Pick { control: Option<String> },
     /// A host-owned `baton service` supervisor invocation — see
     /// [`crate::service`].
@@ -435,7 +436,7 @@ enum SeedSource {
 /// envelope is constructed) or a path to a complete `baton.message/v1` envelope.
 /// Resolved to the envelope only in [`run`], keeping [`parse_args`] free of I/O.
 #[derive(Debug, PartialEq, Eq)]
-enum SendSource {
+pub(crate) enum SendSource {
     /// `--body <text>`: construct a request envelope around this body.
     Body(String),
     /// `--body-file <path>`: like `Body`, with the body read from this path at
@@ -1875,7 +1876,7 @@ fn await_response(
 /// send needs no external id source and two rapid invocations never collide on a
 /// mailbox filename. For `--in`, the addressing arguments are absent (rejected by
 /// [`parse_send`]), so the envelope is taken verbatim.
-fn build_send_envelope(
+pub(crate) fn build_send_envelope(
     source: &SendSource,
     to: Option<String>,
     from: Option<String>,

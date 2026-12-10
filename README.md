@@ -267,8 +267,8 @@ source with `--features local` (legacy; scheduled for removal).
 
 ### Pick managed service sessions
 
-When several `baton service` sessions are running, open the read-only native
-picker from the host:
+When several `baton service` sessions are running, open the native picker from
+the host:
 
 ```bash
 baton pick
@@ -278,15 +278,19 @@ baton pick --control /path/to/service-control
 The default control directory is the same per-user service directory used by
 `baton service` (`$BATON_HOME/service`, or `$HOME/.baton/service`). Use
 `↑`/`↓` or `j`/`k` to select a role, `Enter` to view its bounded log tail,
-`Esc` to return, and `q` or `Ctrl-C` to quit. `busy` means the live service has
-a live mailbox worker processing a claim; `idle` means it is live with no
-claim; `failed` covers dead or unverified service processes, stale claims,
-missing mailbox daemons, and a non-zero worker error streak.
+`m` to compose an operator message, `Enter` to send it, and `Esc` to cancel
+composition or return to the list. `q` quits outside composition, `Ctrl-C` or
+`Ctrl-Q` always quits, and inside composition `q` is ordinary message text.
+`busy` means the live service has a live mailbox worker processing a claim;
+`idle` means it is live with no claim; `failed` covers dead or unverified
+service processes, stale claims, missing mailbox daemons, and a non-zero worker
+error streak.
 
-The picker only reads service records, mailbox state, role JSONL trails, saved
-agent diagnostics, and (on Unix) service stderr. It watches those paths with
-the platform's native filesystem watcher and blocks while idle; it never sends,
-stops, or mutates a session. Missing or torn log tails are shown as available,
-and Windows simply omits the Unix-only service-stderr source. Running it from
-inside a Linux PID-isolated session is refused because that namespace cannot
-reliably probe host session PIDs.
+The picker reads service records, mailbox state, role JSONL trails, saved agent
+diagnostics, and (on Unix) service stderr. It watches those paths with the
+platform's native filesystem watcher and blocks while idle; composing a
+message is the explicit exception and enqueues it through the selected role's
+live mailbox. Missing or torn log tails are shown as available, and Windows
+simply omits the Unix-only service-stderr source. Running it from inside a
+Linux PID-isolated session is refused because that namespace cannot reliably
+probe host session PIDs.
