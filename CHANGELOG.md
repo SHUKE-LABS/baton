@@ -10,7 +10,10 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.20.1 (2026-12-10)
+## v0.21.0 … v0.20.1 (2026-12-10)
+
+### Features
+- feat: send messages from baton pick (#407)
 
 ### Other Changes
 - Add read-only baton session picker (#406)
