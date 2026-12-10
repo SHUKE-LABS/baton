@@ -10,6 +10,11 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
+## v0.20.1 (2026-12-10)
+
+### Other Changes
+- Add read-only baton session picker (#406)
+
 ## v0.20.0 … v0.19.3 (2026-12-07)
 
 ### Features
