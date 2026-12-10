@@ -19,7 +19,7 @@ use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
     enable_raw_mode, size,
 };
-use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::error::{BatonError, Result};
 use crate::log::{self, Outcome};
@@ -306,6 +306,11 @@ impl PickerModel {
 
     fn render(&self) -> Result<()> {
         let (width, height) = size().unwrap_or((120, 40));
+        let (width, height) = if width == 0 || height == 0 {
+            (120, 40)
+        } else {
+            (width, height)
+        };
         let mut lines = match self.screen {
             Screen::List => self.render_list(height),
             Screen::Tail => self.render_tail(height),
@@ -594,11 +599,24 @@ struct WatchState {
     watched: HashSet<PathBuf>,
 }
 
+fn event_needs_refresh(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    )
+}
+
 impl WatchState {
     fn new(tx: Sender<UiEvent>) -> Result<Self> {
         let watcher = RecommendedWatcher::new(
-            move |_event| {
-                let _ = tx.send(UiEvent::Refresh);
+            move |event: notify::Result<notify::Event>| match event {
+                Ok(event) if event_needs_refresh(&event.kind) => {
+                    let _ = tx.send(UiEvent::Refresh);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = tx.send(UiEvent::Refresh);
+                }
             },
             Config::default(),
         )
@@ -703,6 +721,44 @@ mod tests {
         let missing = root.join("missing").join("child");
         assert_eq!(existing_watch_path(&missing), Some(root.clone()));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_ignores_directory_reads_but_reports_file_creation() {
+        let root = temp_root("watcher-events");
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = WatchState::new(tx).expect("create watcher");
+        watcher.refresh(vec![root.clone()]).expect("watch root");
+
+        // Watch registration and the fixture setup can produce an initial
+        // backend event. Drain it before testing the quiet read path.
+        drain_events_for(&rx, Duration::from_millis(100));
+        fs::read_dir(&root).expect("read watched directory");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "directory access must not schedule a refresh"
+        );
+
+        fs::write(root.join("created"), "event").expect("create watched file");
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(1)),
+                Ok(UiEvent::Refresh)
+            ),
+            "a file creation should schedule a refresh"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain_events_for(rx: &mpsc::Receiver<UiEvent>, duration: Duration) {
+        let deadline = std::time::Instant::now() + duration;
+        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+            if rx.recv_timeout(remaining).is_err() {
+                break;
+            }
+        }
     }
 
     #[test]

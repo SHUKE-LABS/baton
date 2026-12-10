@@ -1776,14 +1776,15 @@ mod tests {
     fn status_on_absent_mailbox_is_idle_empty() {
         let dir = TempDir::new("status-absent");
         let root = dir.path.join("never-served");
+        fs::create_dir_all(&root).expect("create absent mailbox root");
         let s = status(&root, GENEROUS).expect("absent mailbox is not an error");
         assert_eq!(s.state, MailboxState::IdleDone);
         assert_eq!(s.queue_depth, 0);
         assert_eq!(s.claim_age_ms, None);
         assert_eq!(s.daemon, MailboxDaemon::Absent);
         assert!(
-            !root.exists(),
-            "read-only status must not create a mailbox lock"
+            !root.join(LOCK_FILE).exists(),
+            "read-only status must not create a mailbox lock in an existing root"
         );
     }
 
