@@ -10,6 +10,11 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
+## v0.21.1 (2026-12-18)
+
+### Other Changes
+- ci(release): log npm publish OIDC exchange (#409)
+
 ## v0.21.0 … v0.20.1 (2026-12-10)
 
 ### Features
