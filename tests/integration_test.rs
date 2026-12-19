@@ -11,12 +11,16 @@
 //! confidence that the same logic survives a real `ureq` round-trip.
 
 #[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
 #[cfg(feature = "local")]
 use std::io::{Read, Write};
 #[cfg(feature = "local")]
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Child, ExitStatus, Output};
 use std::process::{Command, Stdio};
 // Every `thread` user is either a Unix process-parentage test or a local-mode
 // fake, so a Windows default-feature build has no use for the import.
@@ -1594,6 +1598,230 @@ impl TempMailbox {
 impl Drop for TempMailbox {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn read_process_capture(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|error| {
+        panic!("could not read process capture {}: {error}", path.display())
+    })
+}
+
+#[cfg(unix)]
+fn process_capture_diagnostic(captures: Option<(&Path, &Path)>) -> (String, String) {
+    let Some((stdout, stderr)) = captures else {
+        return (
+            "<stdout not captured>".to_string(),
+            "<stderr not captured>".to_string(),
+        );
+    };
+    let read = |path: &Path| match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => format!("<capture unavailable: {error}>"),
+    };
+    (read(stdout), read(stderr))
+}
+
+#[cfg(unix)]
+fn terminate_child(child: &mut Child) -> Option<ExitStatus> {
+    let _ = child.kill();
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_child_bounded(
+    child: &mut Child,
+    phase: &str,
+    timeout: Duration,
+    captures: Option<(&Path, &Path)>,
+) -> ExitStatus {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    let status = terminate_child(child);
+                    let (stdout, stderr) = process_capture_diagnostic(captures);
+                    panic!(
+                        "phase {phase}: child timed out after {timeout:?}; status={status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                    );
+                }
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(error) => {
+                let status = terminate_child(child);
+                let (stdout, stderr) = process_capture_diagnostic(captures);
+                panic!(
+                    "phase {phase}: could not poll child: {error}; status={status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn captured_output(status: ExitStatus, stdout_path: &Path, stderr_path: &Path) -> Output {
+    let stdout = read_process_capture(stdout_path);
+    let stderr = read_process_capture(stderr_path);
+    let _ = std::fs::remove_file(stdout_path);
+    let _ = std::fs::remove_file(stderr_path);
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[cfg(unix)]
+fn run_command_bounded(
+    mut command: Command,
+    root: &Path,
+    phase: &str,
+    timeout: Duration,
+) -> Output {
+    let stdout_path = root.join(format!(".{phase}.stdout"));
+    let stderr_path = root.join(format!(".{phase}.stderr"));
+    command.stdout(Stdio::from(File::create(&stdout_path).unwrap_or_else(
+        |error| {
+            panic!(
+                "phase {phase}: could not create stdout capture {}: {error}",
+                stdout_path.display()
+            )
+        },
+    )));
+    command.stderr(Stdio::from(File::create(&stderr_path).unwrap_or_else(
+        |error| {
+            panic!(
+                "phase {phase}: could not create stderr capture {}: {error}",
+                stderr_path.display()
+            )
+        },
+    )));
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("phase {phase}: could not spawn command: {error}"));
+    let status = wait_child_bounded(
+        &mut child,
+        phase,
+        timeout,
+        Some((&stdout_path, &stderr_path)),
+    );
+    captured_output(status, &stdout_path, &stderr_path)
+}
+
+#[cfg(unix)]
+fn run_baton_bounded(
+    root: &Path,
+    phase: &str,
+    timeout: Duration,
+    configure: impl FnOnce(&mut Command),
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_baton"));
+    configure(&mut command);
+    run_command_bounded(command, root, phase, timeout)
+}
+
+#[cfg(unix)]
+fn best_effort_service_teardown(control: &Path) {
+    let Some(control) = control.to_str() else {
+        return;
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_baton"));
+    command.args(["service", "teardown", "--control", control, "--force"]);
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) | Err(_) => {
+                let _ = terminate_child(&mut child);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+struct IntegrationProcessGuard {
+    control: PathBuf,
+    children: Vec<Option<Child>>,
+    stopped_client: Option<u32>,
+}
+
+#[cfg(unix)]
+impl IntegrationProcessGuard {
+    fn new(control: PathBuf) -> Self {
+        Self {
+            control,
+            children: Vec::new(),
+            stopped_client: None,
+        }
+    }
+
+    fn track(&mut self, child: Child) -> usize {
+        self.children.push(Some(child));
+        self.children.len() - 1
+    }
+
+    fn child_mut(&mut self, slot: usize) -> &mut Child {
+        self.children[slot]
+            .as_mut()
+            .expect("tracked child has already been reaped")
+    }
+
+    fn reap(
+        &mut self,
+        slot: usize,
+        phase: &str,
+        timeout: Duration,
+        captures: Option<(&Path, &Path)>,
+    ) -> ExitStatus {
+        let status = wait_child_bounded(self.child_mut(slot), phase, timeout, captures);
+        self.children[slot] = None;
+        status
+    }
+
+    fn mark_stopped_client(&mut self, pid: u32) {
+        self.stopped_client = Some(pid);
+    }
+
+    fn resume_stopped_client(&mut self) -> bool {
+        let Some(pid) = self.stopped_client.take() else {
+            return true;
+        };
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) == 0 }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for IntegrationProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.resume_stopped_client();
+        best_effort_service_teardown(&self.control);
+        for child in self.children.iter_mut().flatten() {
+            let _ = terminate_child(child);
+        }
     }
 }
 
@@ -5695,24 +5923,38 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
     let response_phase_barrier = root.path.join("response-phase.barrier");
     std::fs::write(&response_phase_barrier, "hold").expect("create response phase barrier");
     let control_str = control.to_str().unwrap();
+    let mut cleanup = IntegrationProcessGuard::new(control.clone());
 
     let wait_for_live = || {
-        for _ in 0..200 {
-            if let Ok(out) = Command::new(env!("CARGO_BIN_EXE_baton"))
-                .args(["service", "status", "--control", control_str])
-                .output()
-                && out.status.success()
+        let deadline = integration_test_deadline();
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "phase service-live: status deadline expired"
+            );
+            let out = run_baton_bounded(&root.path, "service-status-live", remaining, |command| {
+                command.args(["service", "status", "--control", control_str]);
+            });
+            if out.status.success()
                 && String::from_utf8_lossy(&out.stdout).contains("\"service_running\":true")
             {
                 return;
             }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "phase service-live: service did not report live\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
             thread::sleep(Duration::from_millis(50));
         }
-        panic!("baton service run did not report live in time");
     };
 
     let wait_for_task_request = || -> PathBuf {
-        for _ in 0..200 {
+        let deadline = integration_test_deadline();
+        loop {
             for directory in ["task-requests", "task-processing"] {
                 let dir = control.join(directory);
                 if let Ok(entries) = std::fs::read_dir(&dir)
@@ -5727,39 +5969,47 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
                     return path;
                 }
             }
-            thread::sleep(Duration::from_millis(10));
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "phase task-request: request was not written or claimed in time"
+            );
+            thread::sleep(remaining.min(Duration::from_millis(10)));
         }
-        panic!("task-start request was not written or claimed in time");
     };
 
     let mut run = Command::new(env!("CARGO_BIN_EXE_baton"));
     run.args(["service", "run", "--control", control_str]);
     run.stdout(Stdio::null());
     run.stderr(Stdio::null());
-    let mut run_child = run.spawn().expect("spawn initial baton service run");
+    let run_slot = cleanup.track(run.spawn().expect("spawn initial baton service run"));
     wait_for_live();
 
-    let session_start = Command::new(env!("CARGO_BIN_EXE_baton"))
-        .args([
-            "service",
-            "start",
-            "--control",
-            control_str,
-            "--inbox",
-            session_inbox.to_str().unwrap(),
-            "--outbox",
-            session_outbox.to_str().unwrap(),
-            "--poll-ms",
-            "20",
-            "--agent-cmd",
-            "sh",
-            "--agent-arg",
-            "-c",
-            "--agent-arg",
-            "cat >/dev/null; sleep 30",
-        ])
-        .output()
-        .expect("start task owner session");
+    let session_start = run_baton_bounded(
+        &root.path,
+        "session-start",
+        integration_test_deadline_duration(None),
+        |command| {
+            command.args([
+                "service",
+                "start",
+                "--control",
+                control_str,
+                "--inbox",
+                session_inbox.to_str().unwrap(),
+                "--outbox",
+                session_outbox.to_str().unwrap(),
+                "--poll-ms",
+                "20",
+                "--agent-cmd",
+                "sh",
+                "--agent-arg",
+                "-c",
+                "--agent-arg",
+                "cat >/dev/null; sleep 30",
+            ]);
+        },
+    );
     assert!(
         session_start.status.success(),
         "service start should exit 0; stderr: {}",
@@ -5780,6 +6030,8 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         .expect("open service admission lock");
     admission_lock.lock().expect("hold service admission lock");
 
+    let failed_stdout = root.path.join("failed-task-start.stdout");
+    let failed_stderr = root.path.join("failed-task-start.stderr");
     let mut failed_start = Command::new(env!("CARGO_BIN_EXE_baton"));
     failed_start.args([
         "task",
@@ -5803,11 +6055,17 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         "--callback-inbox",
         callback_inbox.to_str().unwrap(),
     ]);
-    failed_start.stdout(Stdio::piped());
-    failed_start.stderr(Stdio::piped());
-    let failed_start = failed_start
-        .spawn()
-        .expect("spawn task start that loses its supervisor");
+    failed_start.stdout(Stdio::from(
+        File::create(&failed_stdout).expect("create failed task-start stdout capture"),
+    ));
+    failed_start.stderr(Stdio::from(
+        File::create(&failed_stderr).expect("create failed task-start stderr capture"),
+    ));
+    let failed_slot = cleanup.track(
+        failed_start
+            .spawn()
+            .expect("spawn task start that loses its supervisor"),
+    );
     let failed_request = wait_for_task_request();
     let failed_request_name = failed_request
         .file_name()
@@ -5815,14 +6073,26 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         .to_owned();
 
     let failure_wait_started = std::time::Instant::now();
-    run_child.kill().expect("kill initial service run");
-    let run_status = run_child.wait().expect("initial service run exits");
+    cleanup
+        .child_mut(run_slot)
+        .kill()
+        .expect("kill initial service run");
+    let run_status = cleanup.reap(
+        run_slot,
+        "initial-service-run-stop",
+        Duration::from_secs(15),
+        None,
+    );
     assert!(!run_status.success(), "initial service run was interrupted");
     drop(admission_lock);
 
-    let failed_output = failed_start
-        .wait_with_output()
-        .expect("wait for failed task start");
+    let failed_status = cleanup.reap(
+        failed_slot,
+        "failed-task-start",
+        integration_test_deadline_duration(None),
+        Some((&failed_stdout, &failed_stderr)),
+    );
+    let failed_output = captured_output(failed_status, &failed_stdout, &failed_stderr);
     let failed_message = format!(
         "{}{}",
         String::from_utf8_lossy(&failed_output.stdout),
@@ -5866,15 +6136,21 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
     );
     restarted_run.stdout(Stdio::null());
     restarted_run.stderr(Stdio::null());
-    let mut restarted_child = restarted_run
-        .spawn()
-        .expect("spawn restarted baton service run");
+    let restarted_slot = cleanup.track(
+        restarted_run
+            .spawn()
+            .expect("spawn restarted baton service run"),
+    );
     wait_for_live();
 
-    let restarted_status = Command::new(env!("CARGO_BIN_EXE_baton"))
-        .args(["task", "status", "--control", control_str])
-        .output()
-        .expect("read tasks after restart");
+    let restarted_status = run_baton_bounded(
+        &root.path,
+        "restarted-task-status",
+        integration_test_deadline_duration(None),
+        |command| {
+            command.args(["task", "status", "--control", control_str]);
+        },
+    );
     let restarted_json: serde_json::Value =
         serde_json::from_slice(&restarted_status.stdout).expect("restarted task status is JSON");
     assert!(
@@ -5914,66 +6190,73 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         "--callback-inbox",
         callback_inbox.to_str().unwrap(),
     ]);
-    successful_start.stdout(Stdio::piped());
-    successful_start.stderr(Stdio::piped());
-    let successful_start = successful_start
-        .spawn()
-        .expect("spawn task start for response race");
+    let successful_stdout = root.path.join("successful-task-start.stdout");
+    let successful_stderr = root.path.join("successful-task-start.stderr");
+    successful_start.stdout(Stdio::from(
+        File::create(&successful_stdout).expect("create successful task-start stdout capture"),
+    ));
+    successful_start.stderr(Stdio::from(
+        File::create(&successful_stderr).expect("create successful task-start stderr capture"),
+    ));
+    let successful_slot = cleanup.track(
+        successful_start
+            .spawn()
+            .expect("spawn task start for response race"),
+    );
     let successful_request = wait_for_task_request();
     let successful_request_name = successful_request
         .file_name()
         .expect("successful request filename")
         .to_owned();
-    let stop_client = Command::new("kill")
-        .arg("-STOP")
-        .arg(successful_start.id().to_string())
-        .status()
-        .expect("stop successful task-start client");
-    assert!(
-        stop_client.success(),
-        "SIGSTOP should stop the task-start client"
-    );
+    let successful_pid = cleanup.child_mut(successful_slot).id();
+    let stopped = unsafe { libc::kill(successful_pid as libc::pid_t, libc::SIGSTOP) == 0 };
+    assert!(stopped, "SIGSTOP should stop the task-start client");
+    cleanup.mark_stopped_client(successful_pid);
     drop(admission_lock);
 
     let response_path = control
         .join("task-responses")
         .join(&successful_request_name);
-    for _ in 0..200 {
-        if response_path.is_file() {
-            break;
-        }
+    let response_deadline = integration_test_deadline();
+    while !response_path.is_file() && std::time::Instant::now() < response_deadline {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(
         response_path.is_file(),
-        "service run should write the successful task response"
+        "phase response-publication: service run should write the successful task response"
     );
     assert!(
         response_phase_barrier.is_file(),
         "service run should pause before persisting responded"
     );
 
-    restarted_child
+    cleanup
+        .child_mut(restarted_slot)
         .kill()
         .expect("kill service run after successful response");
-    let restarted_status = restarted_child.wait().expect("restarted service run exits");
+    let restarted_status = cleanup.reap(
+        restarted_slot,
+        "restarted-service-run-stop",
+        Duration::from_secs(15),
+        None,
+    );
     assert!(
         !restarted_status.success(),
         "restarted service run was interrupted"
     );
-    let continue_client = Command::new("kill")
-        .arg("-CONT")
-        .arg(successful_start.id().to_string())
-        .status()
-        .expect("resume successful task-start client");
     assert!(
-        continue_client.success(),
+        cleanup.resume_stopped_client(),
         "SIGCONT should resume the task-start client"
     );
 
-    let successful_output = successful_start
-        .wait_with_output()
-        .expect("wait for successful task start");
+    let successful_status = cleanup.reap(
+        successful_slot,
+        "successful-task-start",
+        integration_test_deadline_duration(None),
+        Some((&successful_stdout, &successful_stderr)),
+    );
+    let successful_output =
+        captured_output(successful_status, &successful_stdout, &successful_stderr);
     assert!(
         successful_output.status.success(),
         "a written task response remains successful after supervisor exit; stderr: {}",
@@ -6003,12 +6286,16 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
     final_run.args(["service", "run", "--control", control_str]);
     final_run.stdout(Stdio::null());
     final_run.stderr(Stdio::null());
-    let mut final_run_child = final_run.spawn().expect("spawn final baton service run");
+    let final_slot = cleanup.track(final_run.spawn().expect("spawn final baton service run"));
     wait_for_live();
-    let final_status = Command::new(env!("CARGO_BIN_EXE_baton"))
-        .args(["task", "status", "--control", control_str])
-        .output()
-        .expect("read committed task after restart");
+    let final_status = run_baton_bounded(
+        &root.path,
+        "committed-task-status",
+        integration_test_deadline_duration(None),
+        |command| {
+            command.args(["task", "status", "--control", control_str]);
+        },
+    );
     let final_json: serde_json::Value =
         serde_json::from_slice(&final_status.stdout).expect("final task status is JSON");
     let final_tasks = final_json["tasks"].as_array().expect("final tasks array");
@@ -6047,12 +6334,16 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         "restart does not recreate a response already consumed by the client"
     );
 
-    final_run_child
+    cleanup
+        .child_mut(final_slot)
         .kill()
         .expect("kill first response reconciliation run");
-    let final_run_status = final_run_child
-        .wait()
-        .expect("first response reconciliation run exits");
+    let final_run_status = cleanup.reap(
+        final_slot,
+        "first-response-reconciliation-run-stop",
+        Duration::from_secs(15),
+        None,
+    );
     assert!(
         !final_run_status.success(),
         "first response reconciliation run was interrupted"
@@ -6062,14 +6353,20 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
     second_run.args(["service", "run", "--control", control_str]);
     second_run.stdout(Stdio::null());
     second_run.stderr(Stdio::null());
-    let mut second_run_child = second_run
-        .spawn()
-        .expect("spawn second response reconciliation run");
+    let second_slot = cleanup.track(
+        second_run
+            .spawn()
+            .expect("spawn second response reconciliation run"),
+    );
     wait_for_live();
-    let second_status = Command::new(env!("CARGO_BIN_EXE_baton"))
-        .args(["task", "status", "--control", control_str])
-        .output()
-        .expect("read task after second restart");
+    let second_status = run_baton_bounded(
+        &root.path,
+        "second-task-status",
+        integration_test_deadline_duration(None),
+        |command| {
+            command.args(["task", "status", "--control", control_str]);
+        },
+    );
     let second_json: serde_json::Value =
         serde_json::from_slice(&second_status.stdout).expect("second task status is JSON");
     let second_tasks = second_json["tasks"].as_array().expect("second tasks array");
@@ -6105,19 +6402,27 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         "second restart does not recreate a consumed response"
     );
 
-    let teardown = Command::new(env!("CARGO_BIN_EXE_baton"))
-        .args(["service", "teardown", "--control", control_str])
-        .output()
-        .expect("tear down task admission regression processes");
+    let teardown = run_baton_bounded(
+        &root.path,
+        "normal-service-teardown",
+        Duration::from_secs(15),
+        |command| {
+            command.args(["service", "teardown", "--control", control_str]);
+        },
+    );
     assert!(
         teardown.status.success(),
         "teardown should exit 0; stderr: {}",
         String::from_utf8_lossy(&teardown.stderr)
     );
-    let final_status = Command::new(env!("CARGO_BIN_EXE_baton"))
-        .args(["task", "status", "--control", control_str])
-        .output()
-        .expect("read tasks after teardown");
+    let final_status = run_baton_bounded(
+        &root.path,
+        "post-teardown-task-status",
+        integration_test_deadline_duration(None),
+        |command| {
+            command.args(["task", "status", "--control", control_str]);
+        },
+    );
     let final_json: serde_json::Value =
         serde_json::from_slice(&final_status.stdout).expect("final task status is JSON");
     assert!(
@@ -6127,11 +6432,14 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
             .is_empty(),
         "teardown removes the successfully admitted task"
     );
+    let second_run_status = cleanup.reap(
+        second_slot,
+        "final-service-run",
+        Duration::from_secs(15),
+        None,
+    );
     assert!(
-        second_run_child
-            .wait()
-            .expect("final service run exits")
-            .success(),
+        second_run_status.success(),
         "final service run exits cleanly on teardown"
     );
 }
