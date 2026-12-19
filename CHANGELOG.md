@@ -10,13 +10,14 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.21.3 … v0.21.2 (2026-12-19)
+## v0.21.4 … v0.21.2 (2026-12-19)
 
 ### Fixes
 - fix(release): extract npm zip without unzip (#411)
 
 ### Other Changes
 - feature/issue 413 adhoc breaker counter verb (#414)
+- test: bound task admission loss integration cleanup (#415)
 
 ## v0.21.1 (2026-12-18)
 
