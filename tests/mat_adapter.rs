@@ -189,6 +189,82 @@ fn mat_adhoc_breaker_counts_an_idle_turn_when_the_head_does_not_move() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A first-seen PR does not count as progress, while a later PR change does,
+/// even when the HEAD stays put.
+#[test]
+fn mat_adhoc_breaker_uses_pr_changes_to_derive_progress() {
+    let dir = std::env::temp_dir().join(format!("baton-matbreaker-pr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let state = dir.join("issue-6464");
+    let lock = dir.join("lock");
+
+    std::fs::write(&state, "turns=0\nidle-turns=0\n").expect("write empty state");
+    let first = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "mat",
+            "adhoc-breaker",
+            "--state",
+            state.to_str().unwrap(),
+            "--lock",
+            lock.to_str().unwrap(),
+            "--counter",
+            "turns",
+            "--head-before",
+            "aaa111",
+            "--head-after",
+            "aaa111",
+            "--pr",
+            "42",
+        ])
+        .env_clear()
+        .output()
+        .expect("run first turn");
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_state = std::fs::read_to_string(&state).expect("read first state");
+    assert!(
+        first_state.contains("idle-turns=1"),
+        "first-seen PR state: {first_state:?}"
+    );
+
+    std::fs::write(&state, "turns=1\nidle-turns=1\npr=41\n").expect("write prior PR state");
+    let changed = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "mat",
+            "adhoc-breaker",
+            "--state",
+            state.to_str().unwrap(),
+            "--lock",
+            lock.to_str().unwrap(),
+            "--counter",
+            "turns",
+            "--head-before",
+            "aaa111",
+            "--head-after",
+            "aaa111",
+            "--pr",
+            "42",
+        ])
+        .env_clear()
+        .output()
+        .expect("run changed PR turn");
+    assert!(
+        changed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    let changed_state = std::fs::read_to_string(&state).expect("read changed state");
+    assert!(
+        changed_state.contains("idle-turns=0"),
+        "changed PR state: {changed_state:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A counter that is not the turn counter is spent on its own, and the turn
 /// counters are untouched.
 #[test]
@@ -258,5 +334,45 @@ fn mat_adhoc_breaker_rejects_an_unknown_counter() {
     assert!(!out.status.success(), "an unknown counter must fail");
     let state_text = std::fs::read_to_string(&state).expect("read state");
     assert!(state_text.contains("turns=5"), "state: {state_text:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A persistence failure is deterministic when the state's parent is a
+/// regular file: the command fails without creating a target or changing the
+/// occupied parent.
+#[test]
+fn mat_adhoc_breaker_leaves_state_unchanged_when_persistence_cannot_start() {
+    let dir = std::env::temp_dir().join(format!("baton-matbreaker-write-{}/", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let occupied = dir.join("occupied");
+    std::fs::write(&occupied, "keep me\n").expect("write occupied parent");
+    let state = occupied.join("issue-6464");
+    let lock = dir.join("lock");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "mat",
+            "adhoc-breaker",
+            "--state",
+            state.to_str().unwrap(),
+            "--lock",
+            lock.to_str().unwrap(),
+            "--counter",
+            "turns",
+        ])
+        .env_clear()
+        .output()
+        .expect("run baton mat adhoc-breaker");
+
+    assert!(
+        !out.status.success(),
+        "a failed persistence must fail closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&occupied).expect("read occupied parent"),
+        "keep me\n"
+    );
+    assert!(!state.exists(), "failed persistence must not create state");
     let _ = std::fs::remove_dir_all(&dir);
 }

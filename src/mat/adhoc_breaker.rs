@@ -14,7 +14,7 @@
 //!
 //! The contract is specified in `docs/mat-adapter.md`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -209,14 +209,25 @@ fn apply(fields: &mut Vec<(String, String)>, written: &[(String, String)]) {
 /// would make the elapsed-time bound read as "spent since the epoch" and
 /// refuse the very first wait.
 fn write_fields(path: &Path, fields: &[(String, String)]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
             BatonError::Io(format!(
-                "mat breaker state {} could not be created: {err}",
-                parent.display()
+                "mat breaker state {} has no usable filename",
+                path.display()
             ))
         })?;
-    }
+    fs::create_dir_all(parent).map_err(|err| {
+        BatonError::Io(format!(
+            "mat breaker state {} could not be created: {err}",
+            parent.display()
+        ))
+    })?;
     let mut body = String::new();
     for (key, value) in fields {
         body.push_str(key);
@@ -229,26 +240,12 @@ fn write_fields(path: &Path, fields: &[(String, String)]) -> Result<()> {
         body.push_str(&now_secs().to_string());
         body.push('\n');
     }
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "baton-state".to_string());
-    let tmp = path.with_file_name(format!("{name}.tmp.{}", std::process::id()));
-    fs::write(&tmp, body).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
+    crate::mailbox::atomic_write(parent, name, &body).map_err(|err| {
         BatonError::Io(format!(
             "mat breaker state {} could not be written: {err}",
             path.display()
         ))
-    })?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(BatonError::Io(format!(
-            "mat breaker state {} could not be replaced: {err}",
-            path.display()
-        )));
-    }
-    Ok(())
+    })
 }
 
 /// The current epoch second, used for the `started-at` field.
@@ -286,13 +283,18 @@ fn take_lock(path: &Path) -> Result<File> {
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
-            Err(err) if Instant::now() < deadline => {
-                let _ = err;
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 sleep(LOCK_POLL);
             }
-            Err(err) => {
+            Err(TryLockError::WouldBlock) => {
                 return Err(BatonError::Io(format!(
-                    "mat breaker lock {} is held by another process: {err}",
+                    "mat breaker lock {} is held by another process",
+                    path.display()
+                )));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(BatonError::Io(format!(
+                    "mat breaker lock {} could not be acquired: {err}",
                     path.display()
                 )));
             }

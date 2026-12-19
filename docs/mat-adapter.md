@@ -149,8 +149,9 @@ idle unless the HEAD advanced.
 | `pr` | yes | The PR the last turn ran on. |
 | `started-at` | added when absent | The epoch second the budget started at. A state that carries a counter but no start would make an elapsed-time bound read as "spent since the epoch". |
 
-The verb never lowers a counter and never rewrites a field it was not asked
-to spend.
+The verb never lowers the counter it was asked to spend and never rewrites a
+field it was not asked to spend. A `turns` event may reset `idle-turns` to zero
+when the observed HEAD or PR shows progress.
 
 ### Left to mat
 
