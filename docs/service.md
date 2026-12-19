@@ -104,13 +104,17 @@ or isolated control planes. The selected control directory holds:
 - `service.admission.lock` — a short-lived advisory lock shared by task
   admission and session cleanup. It is separate from `service.lock`, which
   the long-lived `service run` holds for its entire lifetime.
-- `service.probe.lock` — a short-lived advisory lock serializing
-  `service.lock`'s acquisition against the liveness probes behind
+- `service.probe.lock` — an advisory lock serializing `service.lock`'s
+  acquisition against the liveness probes behind
   `status`/`stop`/`teardown`/`start`. A probe answers "not running" by
   *taking* `service.lock`, so without this lock a probe landing on a starting
-  `service run` would refuse it as a duplicate instance. It is distinct from
-  `service.admission.lock`, which serializes task admission and session
-  cleanup.
+  `service run` would refuse it as a duplicate instance. During startup,
+  `service run` holds the probe guard through stale-`service.stop` cleanup
+  and admission reconciliation, so a teardown signal cannot be discarded by
+  that cleanup. The startup lock order is probe guard → `service.lock` →
+  admission lock; no path may acquire the probe guard while holding
+  `service.admission.lock`. It is distinct from `service.admission.lock`,
+  which serializes task admission and session cleanup.
 - `service.stop` — the cooperative-stop sentinel `service teardown` drops for
   a live `service run` to observe between polls (mirrors `serve.stop`).
 - `requests/` / `processing/` / `responses/` — the atomic-rename request

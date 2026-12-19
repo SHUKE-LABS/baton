@@ -66,9 +66,12 @@ pub(super) const ADMISSION_LOCK_FILE: &str = "service.admission.lock";
 /// client polling `service status` during a supervisor's startup makes
 /// [`acquire_control_lock`]'s single non-blocking attempt fail with a
 /// spurious "another baton service already holds the control lock", and
-/// the supervisor exits. Held only across the control lock's
-/// open-and-try — never while a session or task is spawned — so blocking
-/// on it is bounded by a handful of syscalls.
+/// the supervisor exits. A normal probe holds it only across the control
+/// lock's open-and-try. During startup, [`run_service`] keeps it through
+/// stale-`service.stop` cleanup and admission reconciliation so a teardown
+/// signal cannot land in that window and be discarded. The startup lock
+/// order is probe guard → `service.lock` → admission lock; no path may
+/// acquire this guard while it holds the admission lock.
 pub(super) const CONTROL_PROBE_LOCK_FILE: &str = "service.probe.lock";
 /// Name of the cooperative-stop sentinel at the control root, mirroring
 /// [`mailbox`]'s `serve.stop`.
@@ -361,9 +364,10 @@ fn reap_exited(sessions: &mut HashMap<String, SessionHandle>) {
 /// acquisition and a liveness probe never overlap. See
 /// [`CONTROL_PROBE_LOCK_FILE`].
 ///
-/// Always taken *before* the control lock and released as soon as that
-/// attempt is done, so it can never participate in a cycle with the
-/// control or admission locks.
+/// Always taken *before* the control lock. Startup retains it through stale
+/// `service.stop` cleanup and admission reconciliation, giving the startup
+/// lock order probe guard → `service.lock` → admission lock. No path may
+/// acquire the probe guard while holding the admission lock.
 fn acquire_control_probe_guard(control: &Path) -> Result<File> {
     let lock_path = control.join(CONTROL_PROBE_LOCK_FILE);
     let lock = service_lock_options().open(&lock_path).map_err(|err| {
