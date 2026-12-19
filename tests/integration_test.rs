@@ -5980,8 +5980,14 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
 
     let mut run = Command::new(env!("CARGO_BIN_EXE_baton"));
     run.args(["service", "run", "--control", control_str]);
-    run.stdout(Stdio::null());
-    run.stderr(Stdio::null());
+    let run_stdout = root.path.join("initial-service-run.stdout");
+    let run_stderr = root.path.join("initial-service-run.stderr");
+    run.stdout(Stdio::from(
+        File::create(&run_stdout).expect("create initial service-run stdout capture"),
+    ));
+    run.stderr(Stdio::from(
+        File::create(&run_stderr).expect("create initial service-run stderr capture"),
+    ));
     let run_slot = cleanup.track(run.spawn().expect("spawn initial baton service run"));
     wait_for_live();
 
@@ -6081,7 +6087,7 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         run_slot,
         "initial-service-run-stop",
         Duration::from_secs(15),
-        None,
+        Some((&run_stdout, &run_stderr)),
     );
     assert!(!run_status.success(), "initial service run was interrupted");
     drop(admission_lock);
@@ -6134,8 +6140,14 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         "BATON_TEST_TASK_RESPONSE_PHASE_BARRIER",
         &response_phase_barrier,
     );
-    restarted_run.stdout(Stdio::null());
-    restarted_run.stderr(Stdio::null());
+    let restarted_stdout = root.path.join("restarted-service-run.stdout");
+    let restarted_stderr = root.path.join("restarted-service-run.stderr");
+    restarted_run.stdout(Stdio::from(
+        File::create(&restarted_stdout).expect("create restarted service-run stdout capture"),
+    ));
+    restarted_run.stderr(Stdio::from(
+        File::create(&restarted_stderr).expect("create restarted service-run stderr capture"),
+    ));
     let restarted_slot = cleanup.track(
         restarted_run
             .spawn()
@@ -6238,7 +6250,7 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         restarted_slot,
         "restarted-service-run-stop",
         Duration::from_secs(15),
-        None,
+        Some((&restarted_stdout, &restarted_stderr)),
     );
     assert!(
         !restarted_status.success(),
@@ -6284,8 +6296,14 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
 
     let mut final_run = Command::new(env!("CARGO_BIN_EXE_baton"));
     final_run.args(["service", "run", "--control", control_str]);
-    final_run.stdout(Stdio::null());
-    final_run.stderr(Stdio::null());
+    let final_stdout = root.path.join("final-service-run.stdout");
+    let final_stderr = root.path.join("final-service-run.stderr");
+    final_run.stdout(Stdio::from(
+        File::create(&final_stdout).expect("create final service-run stdout capture"),
+    ));
+    final_run.stderr(Stdio::from(
+        File::create(&final_stderr).expect("create final service-run stderr capture"),
+    ));
     let final_slot = cleanup.track(final_run.spawn().expect("spawn final baton service run"));
     wait_for_live();
     let final_status = run_baton_bounded(
@@ -6342,7 +6360,7 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         final_slot,
         "first-response-reconciliation-run-stop",
         Duration::from_secs(15),
-        None,
+        Some((&final_stdout, &final_stderr)),
     );
     assert!(
         !final_run_status.success(),
@@ -6351,8 +6369,14 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
 
     let mut second_run = Command::new(env!("CARGO_BIN_EXE_baton"));
     second_run.args(["service", "run", "--control", control_str]);
-    second_run.stdout(Stdio::null());
-    second_run.stderr(Stdio::null());
+    let second_stdout = root.path.join("second-service-run.stdout");
+    let second_stderr = root.path.join("second-service-run.stderr");
+    second_run.stdout(Stdio::from(
+        File::create(&second_stdout).expect("create second service-run stdout capture"),
+    ));
+    second_run.stderr(Stdio::from(
+        File::create(&second_stderr).expect("create second service-run stderr capture"),
+    ));
     let second_slot = cleanup.track(
         second_run
             .spawn()
@@ -6436,7 +6460,7 @@ fn service_task_start_discards_unadmitted_request_after_run_loss() {
         second_slot,
         "final-service-run",
         Duration::from_secs(15),
-        None,
+        Some((&second_stdout, &second_stderr)),
     );
     assert!(
         second_run_status.success(),
