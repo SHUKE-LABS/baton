@@ -3922,11 +3922,11 @@ fn process_observation(pid: u32) -> ProcessObservation {
             return ProcessObservation::default();
         };
         let fields: Vec<&str> = after_comm.split_whitespace().collect();
-        return ProcessObservation {
+        ProcessObservation {
             state: fields.first().map(|state| (*state).to_string()),
             // `/proc/<pid>/stat` field 22 is index 19 after the comm field.
             start_key: fields.get(19).map(|key| (*key).to_string()),
-        };
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -3943,9 +3943,8 @@ fn process_observation(pid: u32) -> ProcessObservation {
         if !output.status.success() {
             return ProcessObservation::default();
         }
-        let fields: Vec<&str> = String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .collect();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let fields: Vec<&str> = stdout.split_whitespace().collect();
         ProcessObservation {
             state: fields.first().map(|state| (*state).to_string()),
             start_key: (fields.len() > 1).then(|| fields[1..].join(" ")),
@@ -3953,6 +3952,7 @@ fn process_observation(pid: u32) -> ProcessObservation {
     }
 }
 
+/// Reports whether a Unix process is still running rather than a zombie.
 #[cfg(unix)]
 fn process_is_live(pid: u32) -> bool {
     let Ok(output) = Command::new("ps")
@@ -8102,10 +8102,10 @@ fn service_stop_serializes_task_admission_and_reaps_owned_tasks() {
          initial_start_key={:?}; last_start_key={:?}; \
          last_task_status={last_task_status}",
         !last_process_live,
-        &admitted_process.state,
-        &last_process.state,
-        &admitted_process.start_key,
-        &last_process.start_key
+        admitted_process.state,
+        last_process.state,
+        admitted_process.start_key,
+        last_process.start_key
     );
 
     let second_inbox = root.path.join("second-session-inbox");
