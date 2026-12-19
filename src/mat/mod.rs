@@ -11,6 +11,11 @@
 //! `require_live`, stamps the structured origin, records `queued` from the
 //! returned message id (no mailbox rescan), and only then prints that id.
 //! The contract is specified in `docs/mat-adapter.md`.
+//!
+//! `baton mat adhoc-breaker` is the second verb: the counter operation
+//! behind mat's adhoc circuit breaker. The consumer owns the bounds, the
+//! client owns the state file, and the client applies one counter event
+//! under the lock the consumer names.
 
 use std::fs;
 use std::io::Write;
@@ -26,12 +31,18 @@ use crate::mailbox;
 use crate::message::{MessageEnvelope, MessageKind};
 use crate::session::SessionManifest;
 
+mod adhoc_breaker;
+
 /// Usage text for `baton mat`.
 pub const USAGE: &str = concat!(
     "baton mat send --state <baton.state> --to <role> --from <role> (--body <text> | --body-file <path>)\n",
     "    Deliver one relay message into a mat duo session: requires a live serve on the recipient,\n",
     "    stamps the mat origin, records the duo `queued` transition, then prints the message id.\n",
     "    Roles: dev (alias developer), reviewer (alias review); --from also accepts operator and system.\n",
+    "\n",
+    "baton mat adhoc-breaker --state <file> --lock <file> --counter <counter>\n",
+    "    [--head-before <sha> --head-after <sha> --pr <id>]\n",
+    "    Spend one event of a counter on a flat key=value state file, under the caller's lock.\n",
 );
 
 /// The duo recipients a mat `baton.state` session serves.
@@ -45,6 +56,13 @@ pub fn run(args: &[String]) -> Result<()> {
     let stdout = std::io::stdout();
     match args.first().map(String::as_str) {
         Some("send") => send(parse_send(&args[1..])?, stdout.lock()),
+        Some("adhoc-breaker") => {
+            if args[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
+                print!("{}", adhoc_breaker::USAGE);
+                return Ok(());
+            }
+            adhoc_breaker::spend(&adhoc_breaker::parse(&args[1..])?, stdout.lock())
+        }
         Some("--help" | "-h") | None => {
             print!("{USAGE}");
             Ok(())

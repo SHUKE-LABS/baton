@@ -96,7 +96,66 @@ one compact JSON line followed by a newline:
   left untouched. This matches mat's rule that `queued` over any existing state
   is a no-op, so no cross-process lock is needed.
 
+## Entry point: `baton mat adhoc-breaker`
+
+```
+baton mat adhoc-breaker --state <file> --lock <file> --counter <counter>
+    [--head-before <sha> --head-after <sha> --pr <id>]
+```
+
+The counter operation behind mat's adhoc circuit breaker. The consumer owns
+the bounds; the client owns the state. The verb spends one event of one
+counter on a flat `key=value` state file, under the lock file the caller
+names, and prints the fields it wrote. Any failure exits non-zero with a
+diagnostic on stderr, and the consumer then fails its budget closed instead of
+spending an event it cannot account for.
+
+Steps, in order:
+
+1. **Take the lock.** `<lock>` is opened (created if absent) and locked
+   exclusively. A peer that holds it is waited for, up to ten seconds; a lock
+   that stays held is a failure.
+2. **Read the state.** `<state>` is read as flat `key=value` lines. A missing
+   file is an empty state.
+3. **Spend the counter.** The counter's value is read (a missing or malformed
+   value is zero) and incremented. The `turns` counter also derives the idle
+   counter and records the observed HEAD and PR; see below.
+4. **Write the state.** The file is rewritten atomically: a temp file beside
+   it, then a rename. The fields the verb does not own are preserved.
+5. **Print the written fields**, one `key=value` line each.
+
+### Counters
+
+| Counter | Meaning | Fields written |
+|---|---|---|
+| `turns` | one headless turn | `turns`, `idle-turns`, `head`, `pr` |
+| `ci-waits` | one CI wait | `ci-waits` |
+| `renewals` | one context renewal | `renewals` |
+
+The idle counter counts the turns that moved no progress. Progress is the HEAD
+advancing, or the open PR changing: a turn that moved neither is idle. The
+first turn of a session with an empty state has no recorded PR, so it counts as
+idle unless the HEAD advanced.
+
+### State keys
+
+| Key | Written by the verb | Meaning |
+|---|---|---|
+| `turns` | yes | Turns spent. |
+| `idle-turns` | yes | Turns spent without progress. |
+| `ci-waits` | yes | CI waits spent. |
+| `renewals` | yes | Renewals spent. |
+| `head` | yes | The HEAD the last turn ended on. |
+| `pr` | yes | The PR the last turn ran on. |
+| `started-at` | added when absent | The epoch second the budget started at. A state that carries a counter but no start would make an elapsed-time bound read as "spent since the epoch". |
+
+The verb never lowers the counter it was asked to spend and never rewrites a
+field it was not asked to spend. A `turns` event may reset `idle-turns` to zero
+when the observed HEAD or PR shows progress.
+
 ### Left to mat
 
 The owed-ledger update in `baton.state`, the `events.log` line, the
-duplicate-send guard, and team/caucus sessions stay on the mat side.
+duplicate-send guard, and team/caucus sessions stay on the mat side. So do the
+bounds themselves: the client spends counters, mat decides when a counter has
+crossed its limit.
