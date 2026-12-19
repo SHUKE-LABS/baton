@@ -10,6 +10,11 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
+## v0.21.2 (2026-12-19)
+
+### Fixes
+- fix(release): extract npm zip without unzip (#411)
+
 ## v0.21.1 (2026-12-18)
 
 ### Other Changes
