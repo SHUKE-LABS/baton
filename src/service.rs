@@ -2657,6 +2657,22 @@ mod imp {
             );
             let _guard = serialize_forks_and_locks();
             let dir = TempDir::new("credential-restart");
+            // macOS records a child's start identity by spawning `ps` after
+            // `spawn()`. Keep this short-lived shell alive until admission
+            // has completed, so that probe cannot observe a zombie and
+            // reject an otherwise valid re-claimed request. The directory
+            // guard also lets the fixture escape if the test unwinds early.
+            let gate = dir.path.join("task-gate");
+            let gate_arg = gate.display().to_string();
+            let control_arg = dir.path.display().to_string();
+            assert!(
+                !gate_arg.contains('\''),
+                "fixture gate path is not shell-safe: {gate_arg}"
+            );
+            assert!(
+                !control_arg.contains('\''),
+                "fixture control path is not shell-safe: {control_arg}"
+            );
             let pid = std::process::id();
             let (started_at, start_epoch_secs) = recorded_start_identity(pid);
             write_session_record(
@@ -2705,7 +2721,9 @@ mod imp {
                 "sh",
                 vec![
                     "-c".to_string(),
-                    format!("if [ -n \"${{{NAME}+x}}\" ]; then echo set; else echo unset; fi"),
+                    format!(
+                        "while [ ! -f '{gate_arg}' ] && [ -d '{control_arg}' ]; do sleep 0.05; done; if [ -n \"${{{NAME}+x}}\" ]; then echo set; else echo unset; fi"
+                    ),
                 ],
                 vec![],
                 10_000,
@@ -2741,6 +2759,7 @@ mod imp {
                 admission::process_one_task_request::<UnixServicePlatform>(&dir.path, &SystemClock)
                     .expect("admit re-claimed request")
                     .expect("re-claimed request spawns a task");
+            fs::write(&gate, b"go").expect("release task fixture");
             let stdout = task_logs_dir(&dir.path, &task_id).join("stdout.log");
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let output = loop {
