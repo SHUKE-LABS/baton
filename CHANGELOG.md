@@ -10,7 +10,7 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.21.5 … v0.21.2 (2026-12-19)
+## v0.21.6 … v0.21.2 (2026-12-19)
 
 ### Fixes
 - fix(release): extract npm zip without unzip (#411)
@@ -19,6 +19,7 @@ _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 - feature/issue 413 adhoc breaker counter verb (#414)
 - test: bound task admission loss integration cleanup (#415)
 - test(service): gate macOS restart fixture identity probe (#419)
+- test: diagnose service stop cleanup flake (#417) (#420)
 
 ## v0.21.1 (2026-12-18)
 
