@@ -276,6 +276,22 @@ pub(super) fn rehydrate_tasks<P: ServicePlatform>(
     Ok(tasks)
 }
 
+/// Persists a task record only while the admission lock proves that cleanup
+/// has not removed it. Supervisor callbacks can run after an external stop
+/// has deleted the record, so an unguarded `write_task_record` here would
+/// resurrect durable task history after cleanup finished.
+pub(super) fn persist_task_record_if_present<P: ServicePlatform>(
+    control: &Path,
+    record: &TaskRecord,
+) -> Result<bool> {
+    let _admission = P::acquire_admission_lock(control)?;
+    if !task_record_exists(control, &record.id)? {
+        return Ok(false);
+    }
+    write_task_record(control, record)?;
+    Ok(true)
+}
+
 /// Outcome of one [`tick_one_task`] call.
 #[derive(Debug)]
 pub(super) enum TaskTick {
@@ -311,7 +327,9 @@ pub(super) fn tick_one_task<P: ServicePlatform>(
 
     let now_ms = clock.now_ms();
     let elapsed_ms = now_ms.saturating_sub(running.started_ms);
-    deliver_due_milestones(control, id, running, elapsed_ms, clock)?;
+    if deliver_due_milestones(control, id, running, elapsed_ms, clock)? {
+        return Ok(TaskTick::Finished);
+    }
 
     let rehydrated_liveness = if running.child.is_none() {
         let signal_due = (running.term_sent_at_ms.is_none()
@@ -505,12 +523,12 @@ fn deliver_due_milestones<P: ServicePlatform>(
     running: &mut RunningTask<P>,
     elapsed_ms: u64,
     clock: &dyn Clock,
-) -> Result<()> {
+) -> Result<bool> {
     let now_ms = clock.now_ms();
     if let Some(next_retry_ms) = running.next_milestone_retry_ms
         && now_ms < next_retry_ms
     {
-        return Ok(());
+        return Ok(false);
     }
 
     for index in milestones_due(
@@ -521,9 +539,16 @@ fn deliver_due_milestones<P: ServicePlatform>(
         match deliver_task_event(&running.record, TaskEventKind::Milestone { index }) {
             Ok(()) => {
                 running.record.delivered_milestones = index + 1;
-                if let Err(err) = write_task_record(control, &running.record) {
-                    running.record.delivered_milestones = index;
-                    return Err(err);
+                match persist_task_record_if_present::<P>(control, &running.record) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        running.record.delivered_milestones = index;
+                        return Ok(true);
+                    }
+                    Err(err) => {
+                        running.record.delivered_milestones = index;
+                        return Err(err);
+                    }
                 }
                 running.milestone_delivery_attempts = 0;
                 running.next_milestone_retry_ms = None;
@@ -538,9 +563,16 @@ fn deliver_due_milestones<P: ServicePlatform>(
                         running.record.spec.callback.inbox
                     );
                     running.record.delivered_milestones = index + 1;
-                    if let Err(write_err) = write_task_record(control, &running.record) {
-                        running.record.delivered_milestones = index;
-                        return Err(write_err);
+                    match persist_task_record_if_present::<P>(control, &running.record) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            running.record.delivered_milestones = index;
+                            return Ok(true);
+                        }
+                        Err(write_err) => {
+                            running.record.delivered_milestones = index;
+                            return Err(write_err);
+                        }
                     }
                     running.milestone_delivery_attempts = 0;
                     running.next_milestone_retry_ms = None;
@@ -566,7 +598,7 @@ fn deliver_due_milestones<P: ServicePlatform>(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Delivers a task's terminal callback exactly once, then retains its
@@ -574,7 +606,7 @@ fn deliver_due_milestones<P: ServicePlatform>(
 /// whose `terminal_delivered_at_ms` is already set (delivered earlier this
 /// run, or before a restart) skips straight to the retention check —
 /// delivery is never repeated once it has succeeded.
-fn deliver_terminal_event<P: ServicePlatform>(
+pub(super) fn deliver_terminal_event<P: ServicePlatform>(
     control: &Path,
     running: &mut RunningTask<P>,
     clock: &dyn Clock,
@@ -590,9 +622,16 @@ fn deliver_terminal_event<P: ServicePlatform>(
         match deliver_task_event(&running.record, TaskEventKind::Terminal) {
             Ok(()) => {
                 running.record.terminal_delivered_at_ms = Some(now_ms);
-                if let Err(err) = write_task_record(control, &running.record) {
-                    running.record.terminal_delivered_at_ms = None;
-                    return Err(err);
+                match persist_task_record_if_present::<P>(control, &running.record) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        running.record.terminal_delivered_at_ms = None;
+                        return Ok(TaskTick::Finished);
+                    }
+                    Err(err) => {
+                        running.record.terminal_delivered_at_ms = None;
+                        return Err(err);
+                    }
                 }
             }
             Err(err) => {

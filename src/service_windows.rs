@@ -11,13 +11,15 @@ use super::control::{
     execute_stop, execute_task_cancel, execute_task_status, execute_teardown, io_err,
     is_session_alive, run_service, serve_argv, submit_start_request, submit_task_start_request,
 };
-use super::records::{SessionRecord, read_task_record, write_task_record};
+use super::records::SessionRecord;
 #[cfg(test)]
 use super::records::{
     TaskStartResponse, list_session_records, list_task_records, mark_task_start_ack,
     read_session_record, remove_task_record, session_record_path, task_logs_dir, task_record_path,
     task_start_ack_exists, task_start_response_path, write_session_record,
 };
+#[cfg(test)]
+use super::records::{read_task_record, write_task_record};
 use super::task_tick::{
     self, Liveness, ServicePlatform, TaskLivenessMode, TaskLivenessRefresh, TerminationSignal,
     liveness_sample_is_fresh, task_cancel_sentinel_path,
@@ -508,15 +510,10 @@ impl ServicePlatform for WindowsServicePlatform {
         exit_code: Option<i32>,
         elapsed_ms: u64,
     ) -> Result<bool> {
-        let _admission = acquire_admission_lock(control)?;
-        if read_task_record(control, &record.id)?.is_none() {
-            return Ok(false);
-        }
         record.state = state;
         record.exit_code = exit_code;
         record.elapsed_ms = Some(elapsed_ms);
-        write_task_record(control, record)?;
-        Ok(true)
+        task_tick::persist_task_record_if_present::<Self>(control, record)
     }
 
     fn keep_child_handle_while_draining() -> bool {

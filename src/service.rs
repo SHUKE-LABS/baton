@@ -454,6 +454,7 @@ mod imp {
         io_err, is_session_alive, run_service, serve_argv, submit_start_request,
         submit_task_start_request,
     };
+    use super::records::SessionRecord;
     #[cfg(all(test, target_os = "linux"))]
     use super::records::mark_task_start_ack;
     #[cfg(all(test, target_os = "linux"))]
@@ -464,13 +465,14 @@ mod imp {
     use super::records::task_start_rollback_exists;
     #[cfg(test)]
     use super::records::write_session_record;
-    use super::records::{SessionRecord, read_task_record, write_task_record};
     #[cfg(test)]
     use super::records::{
         StartResponse, TaskStartResponse, list_session_records, list_task_records,
         read_session_record, remove_session_record, responses_dir, sessions_dir,
         task_start_ack_exists,
     };
+    #[cfg(test)]
+    use super::records::{read_task_record, write_task_record};
     #[cfg(test)]
     use super::records::{
         remove_task_record, session_record_path, task_logs_dir, task_processing_dir,
@@ -487,7 +489,7 @@ mod imp {
     #[cfg(test)]
     use super::task_tick::{
         DEFAULT_TASK_RETENTION_MS, RunningTask as SharedRunningTask, deliver_task_event,
-        finalize_task, tick_one_task,
+        deliver_terminal_event, finalize_task, tick_one_task,
     };
     use super::*;
     #[cfg(test)]
@@ -766,15 +768,10 @@ mod imp {
             exit_code: Option<i32>,
             elapsed_ms: u64,
         ) -> Result<bool> {
-            let _admission = acquire_admission_lock(control)?;
-            if read_task_record(control, &record.id)?.is_none() {
-                return Ok(false);
-            }
             record.state = state;
             record.exit_code = exit_code;
             record.elapsed_ms = Some(elapsed_ms);
-            write_task_record(control, record)?;
-            Ok(true)
+            task_tick::persist_task_record_if_present::<Self>(control, record)
         }
 
         fn keep_child_handle_while_draining() -> bool {
@@ -5609,6 +5606,42 @@ mod imp {
                     .expect("read removed task")
                     .is_none(),
                 "finalizing an externally removed task does not resurrect its record"
+            );
+        }
+
+        /// Terminal delivery must not recreate a record removed after the
+        /// supervisor persisted its terminal state.
+        #[test]
+        fn terminal_delivery_does_not_resurrect_removed_record() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("terminal-delivery-removed-task");
+            let clock = FakeClock::new();
+            let callback_inbox = dir.path.join("callback");
+            let mut running =
+                terminal_running_task(&dir.path, "task-delivery-removed", &callback_inbox, &clock);
+
+            assert!(
+                <UnixServicePlatform as ServicePlatform>::persist_terminal_task(
+                    &dir.path,
+                    &mut running.record,
+                    TaskState::Failed,
+                    None,
+                    10,
+                )
+                .expect("persist terminal task")
+            );
+            remove_task_record(&dir.path, "task-delivery-removed").expect("remove task record");
+
+            assert!(matches!(
+                deliver_terminal_event(&dir.path, &mut running, &clock)
+                    .expect("deliver removed task's terminal event"),
+                TaskTick::Finished
+            ));
+            assert!(
+                read_task_record(&dir.path, "task-delivery-removed")
+                    .expect("read removed task")
+                    .is_none(),
+                "terminal delivery does not resurrect a record removed by cleanup"
             );
         }
 
