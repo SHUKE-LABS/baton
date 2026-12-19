@@ -91,6 +91,42 @@ make_npm_archive_fixture() {
     done < <(release_npm_platform_rows)
 }
 
+test_npm_zip_extraction_falls_back_to_powershell() (
+    set -euo pipefail
+    local repo archive_path extract_dir
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    mkdir -p "${repo}/bin" "${repo}/extract"
+    archive_path="${repo}/baton.zip"
+    extract_dir="${repo}/extract"
+    printf 'fake zip archive\n' >"${archive_path}"
+
+    printf '%s\n' \
+        '#!/bin/bash' \
+        'set -euo pipefail' \
+        '[[ "${1:-}" == "-w" ]]' \
+        'printf "%s\\n" "${2:?}"' \
+        >"${repo}/bin/cygpath"
+    printf '%s\n' \
+        '#!/bin/bash' \
+        'set -euo pipefail' \
+        '[[ "${1:-}" == "-NoProfile" && "${2:-}" == "-NonInteractive" && "${3:-}" == "-Command" ]]' \
+        '[[ "${4:-}" == *"Expand-Archive"* && "${4:-}" == *"-LiteralPath"* && "${4:-}" == *"-Force"* && "${4:-}" == *"-ErrorAction Stop"* ]]' \
+        '[[ "${4:-}" == *"${POWERSHELL_EXPECTED_ARCHIVE}"* && "${4:-}" == *"${POWERSHELL_EXPECTED_EXTRACT}"* ]]' \
+        'printf "fake windows baton\\n" >"${POWERSHELL_EXPECTED_EXTRACT}/baton.exe"' \
+        >"${repo}/bin/powershell.exe"
+    chmod +x "${repo}/bin/cygpath" "${repo}/bin/powershell.exe"
+
+    (
+        PATH="${repo}/bin"
+        POWERSHELL_EXPECTED_ARCHIVE="${archive_path}" \
+            POWERSHELL_EXPECTED_EXTRACT="${extract_dir}" \
+            release_npm_extract_zip "${archive_path}" "${extract_dir}"
+    )
+    assert_eq "fake windows baton" "$(cat "${extract_dir}/baton.exe")" \
+        "ZIP extraction falls back to PowerShell when unzip is unavailable"
+)
+
 link_npm_shim_node_modules() {
     local repo="${1}" package_key
 
@@ -1013,6 +1049,7 @@ tests=(
     test_patch_and_feature_reset_behavior
     test_conventional_commit_classification
     test_invalid_tags_and_bump_kinds_fail
+    test_npm_zip_extraction_falls_back_to_powershell
     test_npm_platform_matrix_and_staging
     test_npm_pack_checksums
     test_npm_publish_path_is_unambiguous
