@@ -3901,7 +3901,58 @@ fn read_ppid(pid: u32) -> Option<u32> {
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
-/// Reports whether a Unix process is still running rather than a zombie.
+/// A Unix process sample used to classify a cleanup timeout.
+#[cfg(unix)]
+#[derive(Debug, Clone, Default)]
+struct ProcessObservation {
+    state: Option<String>,
+    start_key: Option<String>,
+}
+
+/// Captures both the process state and its start identity so a timeout can
+/// distinguish a live original process from a zombie or a reused PID.
+#[cfg(unix)]
+fn process_observation(pid: u32) -> ProcessObservation {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return ProcessObservation::default();
+        };
+        let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+            return ProcessObservation::default();
+        };
+        let fields: Vec<&str> = after_comm.split_whitespace().collect();
+        return ProcessObservation {
+            state: fields.first().map(|state| (*state).to_string()),
+            // `/proc/<pid>/stat` field 22 is index 19 after the comm field.
+            start_key: fields.get(19).map(|key| (*key).to_string()),
+        };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(output) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "state=,lstart="])
+            .env("LC_ALL", "C")
+            .env("LC_TIME", "C")
+            .env("TZ", "UTC")
+            .output()
+        else {
+            return ProcessObservation::default();
+        };
+        if !output.status.success() {
+            return ProcessObservation::default();
+        }
+        let fields: Vec<&str> = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .collect();
+        ProcessObservation {
+            state: fields.first().map(|state| (*state).to_string()),
+            start_key: (fields.len() > 1).then(|| fields[1..].join(" ")),
+        }
+    }
+}
+
 #[cfg(unix)]
 fn process_is_live(pid: u32) -> bool {
     let Ok(output) = Command::new("ps")
@@ -7913,6 +7964,7 @@ fn service_stop_serializes_task_admission_and_reaps_owned_tasks() {
     let admitted_pid = admitted_json["tasks"][0]["pid"]
         .as_u64()
         .expect("admitted task pid") as u32;
+    let admitted_process = process_observation(admitted_pid);
     assert!(
         process_is_live(admitted_pid),
         "admitted task should be running"
@@ -8019,6 +8071,10 @@ fn service_stop_serializes_task_admission_and_reaps_owned_tasks() {
     // ladder, then the task ladder) = 5_000 + 4*2_000 = 13s; budget 300 * 50ms
     // (15s) to clear that worst case with explicit margin under CI load.
     let mut admitted_reaped = false;
+    let mut last_task_status = serde_json::Value::Null;
+    let mut last_process = admitted_process.clone();
+    let mut last_tasks_empty = false;
+    let mut last_process_live = true;
     for _ in 0..300 {
         let status = Command::new(env!("CARGO_BIN_EXE_baton"))
             .args(["task", "status", "--control", control_str])
@@ -8026,7 +8082,11 @@ fn service_stop_serializes_task_admission_and_reaps_owned_tasks() {
             .expect("read task status after service stop");
         let json: serde_json::Value =
             serde_json::from_slice(&status.stdout).expect("task status is JSON");
-        if json["tasks"].as_array().unwrap().is_empty() && !process_is_live(admitted_pid) {
+        last_tasks_empty = json["tasks"].as_array().unwrap().is_empty();
+        last_process = process_observation(admitted_pid);
+        last_process_live = process_is_live(admitted_pid);
+        last_task_status = json;
+        if last_tasks_empty && !last_process_live {
             admitted_reaped = true;
             break;
         }
@@ -8034,7 +8094,18 @@ fn service_stop_serializes_task_admission_and_reaps_owned_tasks() {
     }
     assert!(
         admitted_reaped,
-        "service stop must remove the admitted task and stop its process"
+        "service stop must remove the admitted task and stop its process; \
+         task_records_empty={last_tasks_empty} (task-record half); \
+         process_dead={} (process half); admitted_pid={admitted_pid}; \
+         initial_process={admitted_process:?}; last_process={last_process:?}; \
+         initial_state={:?}; last_state={:?}; \
+         initial_start_key={:?}; last_start_key={:?}; \
+         last_task_status={last_task_status}",
+        !last_process_live,
+        &admitted_process.state,
+        &last_process.state,
+        &admitted_process.start_key,
+        &last_process.start_key
     );
 
     let second_inbox = root.path.join("second-session-inbox");
