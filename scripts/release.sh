@@ -653,6 +653,50 @@ release_npm_validate_package_set() {
     done
 }
 
+release_npm_extract_zip() {
+    local archive_path="${1:-}" extract_dir="${2:-}"
+    local powershell_bin="" archive_windows="" extract_windows=""
+
+    [[ -f "${archive_path}" ]] || {
+        printf "release: ZIP archive not found '%s'\n" "${archive_path}" >&2
+        return 1
+    }
+    [[ -d "${extract_dir}" ]] || {
+        printf "release: ZIP extraction directory not found '%s'\n" "${extract_dir}" >&2
+        return 1
+    }
+
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -q "${archive_path}" -d "${extract_dir}"
+        return $?
+    fi
+
+    if ! command -v powershell.exe >/dev/null 2>&1 || \
+        ! command -v cygpath >/dev/null 2>&1; then
+        printf "release: ZIP extraction requires unzip or powershell.exe with cygpath\n" >&2
+        return 1
+    fi
+
+    powershell_bin="$(command -v powershell.exe)"
+    archive_windows="$(cygpath -w "${archive_path}")" || {
+        printf "release: could not convert ZIP archive path '%s' for PowerShell\n" \
+            "${archive_path}" >&2
+        return 1
+    }
+    extract_windows="$(cygpath -w "${extract_dir}")" || {
+        printf "release: could not convert ZIP extraction path '%s' for PowerShell\n" \
+            "${extract_dir}" >&2
+        return 1
+    }
+
+    # Single-quoted PowerShell paths keep spaces and shell metacharacters inert;
+    # double apostrophes are the PowerShell escape for an apostrophe in a path.
+    archive_windows="${archive_windows//\'/\'\'}"
+    extract_windows="${extract_windows//\'/\'\'}"
+    "${powershell_bin}" -NoProfile -NonInteractive -Command \
+        "Expand-Archive -LiteralPath '${archive_windows}' -DestinationPath '${extract_windows}' -Force -ErrorAction Stop"
+}
+
 release_npm_stage_packages() {
     local version="${1:-}" archive_dir="${2:-}" output_dir="${3:-}"
     local staging="" package_key target npm_os npm_cpu archive binary
@@ -691,10 +735,18 @@ release_npm_stage_packages() {
         mkdir -p "${package_dir}/bin" "${extract_dir}"
         case "${archive}" in
             tar.gz)
-                tar -xzf "${archive_path}" -C "${extract_dir}"
+                if ! tar -xzf "${archive_path}" -C "${extract_dir}"; then
+                    printf "release: failed to extract archive '%s'\n" "${archive_path}" >&2
+                    rm -rf -- "${staging}"
+                    return 1
+                fi
                 ;;
             zip)
-                unzip -q "${archive_path}" -d "${extract_dir}"
+                if ! release_npm_extract_zip "${archive_path}" "${extract_dir}"; then
+                    printf "release: failed to extract archive '%s'\n" "${archive_path}" >&2
+                    rm -rf -- "${staging}"
+                    return 1
+                fi
                 ;;
             *)
                 printf "release: unsupported npm archive type '%s'\n" "${archive}" >&2
