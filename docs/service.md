@@ -109,12 +109,11 @@ or isolated control planes. The selected control directory holds:
   `status`/`stop`/`teardown`/`start`. A probe answers "not running" by
   *taking* `service.lock`, so without this lock a probe landing on a starting
   `service run` would refuse it as a duplicate instance. During startup,
-  `service run` holds the probe guard through stale-`service.stop` cleanup
-  and admission reconciliation, so a teardown signal cannot be discarded by
-  that cleanup. The startup lock order is probe guard → `service.lock` →
-  admission lock; no path may acquire the probe guard while holding
-  `service.admission.lock`. It is distinct from `service.admission.lock`,
-  which serializes task admission and session cleanup.
+  `service run` holds the probe guard only through stale-`service.stop`
+  cleanup, then releases it before writing service info or reconciling task
+  admissions, so a teardown signal cannot be discarded by that cleanup. The
+  probe guard never nests with `service.admission.lock`, which serializes task
+  admission and session cleanup.
 - `service.stop` — the cooperative-stop sentinel `service teardown` drops for
   a live `service run` to observe between polls (mirrors `serve.stop`).
 - `requests/` / `processing/` / `responses/` — the atomic-rename request

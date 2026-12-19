@@ -68,10 +68,10 @@ pub(super) const ADMISSION_LOCK_FILE: &str = "service.admission.lock";
 /// spurious "another baton service already holds the control lock", and
 /// the supervisor exits. A normal probe holds it only across the control
 /// lock's open-and-try. During startup, [`run_service`] keeps it through
-/// stale-`service.stop` cleanup and admission reconciliation so a teardown
-/// signal cannot land in that window and be discarded. The startup lock
-/// order is probe guard → `service.lock` → admission lock; no path may
-/// acquire this guard while it holds the admission lock.
+/// stale-`service.stop` cleanup, then drops it before writing service info or
+/// entering admission reconciliation, so a teardown signal cannot land in
+/// that cleanup window and be discarded. It never nests with the admission
+/// lock, so blocking on it remains bounded by a handful of syscalls.
 pub(super) const CONTROL_PROBE_LOCK_FILE: &str = "service.probe.lock";
 /// Name of the cooperative-stop sentinel at the control root, mirroring
 /// [`mailbox`]'s `serve.stop`.
@@ -178,6 +178,12 @@ pub(super) fn run_service<P: ServicePlatform>(
     // before the startup cleanup below and be mistaken for a stale marker.
     let startup_probe_guard = acquire_control_probe_guard(control)?;
     let lock = acquire_control_lock_under_probe_guard(control)?;
+    // Discard any stale sentinel a prior instance left, so a fresh start
+    // is never killed by a stop meant for an earlier run. Keep this cleanup
+    // under the probe guard, then release the guard before any startup work
+    // that can wait on admission or reconciliation barriers.
+    let _ = fs::remove_file(control.join(CONTROL_STOP_FILE));
+    drop(startup_probe_guard);
     let info = DaemonInfo {
         exe: current_baton_exe()?.display().to_string(),
         version: format!("baton {}", env!("CARGO_PKG_VERSION")),
@@ -190,9 +196,6 @@ pub(super) fn run_service<P: ServicePlatform>(
     let info_json = serde_json::to_string(&info)
         .map_err(|err| BatonError::Io(format!("could not serialize daemon info: {err}")))?;
     mailbox::atomic_write(control, CONTROL_INFO_FILE, &info_json)?;
-    // Discard any stale sentinel a prior instance left, so a fresh start
-    // is never killed by a stop meant for an earlier run.
-    let _ = fs::remove_file(control.join(CONTROL_STOP_FILE));
     // Reconcile task admissions while the startup instance is the only
     // possible request processor. The short-lived lock also serializes
     // this pass with a submitting client writing a rollback marker after
@@ -214,7 +217,6 @@ pub(super) fn run_service<P: ServicePlatform>(
     control_channel(control).reclaim_stale()?;
     admission::reclaim_stale_task_requests(control)?;
     drop(_admission);
-    drop(startup_probe_guard);
     let clock = SystemClock;
     #[cfg(windows)]
     let mut sessions = rehydrate_sessions(control)?;
@@ -364,10 +366,10 @@ fn reap_exited(sessions: &mut HashMap<String, SessionHandle>) {
 /// acquisition and a liveness probe never overlap. See
 /// [`CONTROL_PROBE_LOCK_FILE`].
 ///
-/// Always taken *before* the control lock. Startup retains it through stale
-/// `service.stop` cleanup and admission reconciliation, giving the startup
-/// lock order probe guard → `service.lock` → admission lock. No path may
-/// acquire the probe guard while holding the admission lock.
+/// Always taken *before* the control lock. Startup retains it only through
+/// stale `service.stop` cleanup, then drops it before admission
+/// reconciliation. No path may acquire the probe guard while holding the
+/// admission lock.
 fn acquire_control_probe_guard(control: &Path) -> Result<File> {
     let lock_path = control.join(CONTROL_PROBE_LOCK_FILE);
     let lock = service_lock_options().open(&lock_path).map_err(|err| {
