@@ -4,6 +4,7 @@
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use baton::message::MessageEnvelope;
 
@@ -303,6 +304,56 @@ fn mat_adhoc_breaker_spends_a_wait_counter_on_its_own() {
     assert!(state_text.contains("turns=5"), "state: {state_text:?}");
     // A state file that carries a counter but no start gets one.
     assert!(state_text.contains("started-at="), "state: {state_text:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A caller holding the state lock makes the child wait; releasing it lets
+/// the child spend the counter exactly once.
+#[test]
+fn mat_adhoc_breaker_waits_for_the_state_lock() {
+    let dir = std::env::temp_dir().join(format!("baton-matbreaker-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let state = dir.join("issue-6464");
+    let lock_path = dir.join("lock");
+    std::fs::write(&state, "ci-waits=0\n").expect("write state");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock");
+    lock.try_lock().expect("hold lock");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "mat",
+            "adhoc-breaker",
+            "--state",
+            state.to_str().unwrap(),
+            "--lock",
+            lock_path.to_str().unwrap(),
+            "--counter",
+            "ci-waits",
+        ])
+        .env_clear()
+        .spawn()
+        .expect("spawn baton mat adhoc-breaker");
+    std::thread::sleep(Duration::from_millis(300));
+    let child_while_locked = child.try_wait().expect("poll child");
+    let state_while_locked = std::fs::read_to_string(&state).expect("read locked state");
+    drop(lock);
+
+    let status = child.wait().expect("wait for child");
+    assert!(
+        child_while_locked.is_none(),
+        "child must wait while the lock is held"
+    );
+    assert_eq!(state_while_locked, "ci-waits=0\n");
+    assert!(status.success(), "child must succeed after lock release");
+    let state_after = std::fs::read_to_string(&state).expect("read final state");
+    assert!(state_after.contains("ci-waits=1"), "state: {state_after:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
