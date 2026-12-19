@@ -66,9 +66,12 @@ pub(super) const ADMISSION_LOCK_FILE: &str = "service.admission.lock";
 /// client polling `service status` during a supervisor's startup makes
 /// [`acquire_control_lock`]'s single non-blocking attempt fail with a
 /// spurious "another baton service already holds the control lock", and
-/// the supervisor exits. Held only across the control lock's
-/// open-and-try — never while a session or task is spawned — so blocking
-/// on it is bounded by a handful of syscalls.
+/// the supervisor exits. A normal probe holds it only across the control
+/// lock's open-and-try. During startup, [`run_service`] keeps it through
+/// stale-`service.stop` cleanup, then drops it before writing service info or
+/// entering admission reconciliation, so a teardown signal cannot land in
+/// that cleanup window and be discarded. It never nests with the admission
+/// lock, so blocking on it remains bounded by a handful of syscalls.
 pub(super) const CONTROL_PROBE_LOCK_FILE: &str = "service.probe.lock";
 /// Name of the cooperative-stop sentinel at the control root, mirroring
 /// [`mailbox`]'s `serve.stop`.
@@ -169,7 +172,18 @@ pub(super) fn run_service<P: ServicePlatform>(
     // capability probe outside that window prevents them from racing the
     // startup reconciliation below.
     let session_isolation = super::probe_session_isolation();
-    let lock = acquire_control_lock(control)?;
+    // Keep the probe guard through stale-stop cleanup. A teardown request
+    // waits on the same guard before it can write `service.stop`; without
+    // this hand-off, a request can land after the lock becomes live but
+    // before the startup cleanup below and be mistaken for a stale marker.
+    let startup_probe_guard = acquire_control_probe_guard(control)?;
+    let lock = acquire_control_lock_under_probe_guard(control)?;
+    // Discard any stale sentinel a prior instance left, so a fresh start
+    // is never killed by a stop meant for an earlier run. Keep this cleanup
+    // under the probe guard, then release the guard before any startup work
+    // that can wait on admission or reconciliation barriers.
+    let _ = fs::remove_file(control.join(CONTROL_STOP_FILE));
+    drop(startup_probe_guard);
     let info = DaemonInfo {
         exe: current_baton_exe()?.display().to_string(),
         version: format!("baton {}", env!("CARGO_PKG_VERSION")),
@@ -182,9 +196,6 @@ pub(super) fn run_service<P: ServicePlatform>(
     let info_json = serde_json::to_string(&info)
         .map_err(|err| BatonError::Io(format!("could not serialize daemon info: {err}")))?;
     mailbox::atomic_write(control, CONTROL_INFO_FILE, &info_json)?;
-    // Discard any stale sentinel a prior instance left, so a fresh start
-    // is never killed by a stop meant for an earlier run.
-    let _ = fs::remove_file(control.join(CONTROL_STOP_FILE));
     // Reconcile task admissions while the startup instance is the only
     // possible request processor. The short-lived lock also serializes
     // this pass with a submitting client writing a rollback marker after
@@ -355,9 +366,10 @@ fn reap_exited(sessions: &mut HashMap<String, SessionHandle>) {
 /// acquisition and a liveness probe never overlap. See
 /// [`CONTROL_PROBE_LOCK_FILE`].
 ///
-/// Always taken *before* the control lock and released as soon as that
-/// attempt is done, so it can never participate in a cycle with the
-/// control or admission locks.
+/// Always taken *before* the control lock. Startup retains it only through
+/// stale `service.stop` cleanup, then drops it before admission
+/// reconciliation. No path may acquire the probe guard while holding the
+/// admission lock.
 fn acquire_control_probe_guard(control: &Path) -> Result<File> {
     let lock_path = control.join(CONTROL_PROBE_LOCK_FILE);
     let lock = service_lock_options().open(&lock_path).map_err(|err| {
@@ -378,8 +390,17 @@ fn acquire_control_probe_guard(control: &Path) -> Result<File> {
 ///
 /// A `WouldBlock` here means a *supervisor* holds the lock, never a
 /// passing probe: [`acquire_control_probe_guard`] keeps the two apart.
+#[cfg(test)]
 pub(super) fn acquire_control_lock(control: &Path) -> Result<File> {
     let _guard = acquire_control_probe_guard(control)?;
+    acquire_control_lock_under_probe_guard(control)
+}
+
+/// Takes the control lock while the caller already owns the probe guard.
+/// Keeping that guard alive lets startup discard only a stop marker left by a
+/// prior supervisor; a new teardown cannot publish its marker until this
+/// function's caller has finished that hand-off.
+fn acquire_control_lock_under_probe_guard(control: &Path) -> Result<File> {
     let lock_path = control.join(CONTROL_LOCK_FILE);
     let lock = service_lock_options().open(&lock_path).map_err(|err| {
         BatonError::Io(format!("could not open service lock {lock_path:?}: {err}"))
@@ -2958,5 +2979,42 @@ mod tests {
             (outcome, sent),
             (ForceSignal::Signalled, vec![libc::SIGTERM])
         );
+    }
+
+    /// A teardown cannot publish a stop sentinel in the startup hand-off
+    /// between taking `service.lock` and removing a prior sentinel.
+    #[test]
+    fn startup_probe_guard_keeps_teardown_signal_until_stop_cleanup() {
+        let dir = TempDir::new("startup-stop-race");
+        let startup_guard = acquire_control_probe_guard(&dir.path).expect("startup probe guard");
+        let control_lock = acquire_control_lock_under_probe_guard(&dir.path)
+            .expect("control lock under startup probe guard");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let control = dir.path.clone();
+        let request = std::thread::spawn(move || {
+            ready_tx.send(()).expect("signal request thread started");
+            done_tx
+                .send(request_control_stop(&control))
+                .expect("send stop request result");
+        });
+        ready_rx.recv().expect("wait for stop request thread");
+
+        let blocked_until_startup_finishes =
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(startup_guard);
+        let stop_result = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("stop request after startup guard release")
+            .expect("request stop");
+        request.join().expect("join stop request thread");
+
+        assert!(
+            blocked_until_startup_finishes,
+            "teardown must wait for startup's probe guard"
+        );
+        assert_eq!(stop_result, ControlLiveness::Live);
+        assert!(dir.path.join(CONTROL_STOP_FILE).is_file());
+        drop(control_lock);
     }
 }
