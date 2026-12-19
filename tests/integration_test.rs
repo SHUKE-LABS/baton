@@ -8064,12 +8064,11 @@ fn service_stop_serializes_task_admission_and_reaps_owned_tasks() {
 
     // `service stop`'s own kill ladder (session STOP_GRACE_MS/KILL_GRACE_MS,
     // then the admitted task's KILL_GRACE_MS ladder) already ran inside the
-    // awaited command above, but full convergence — the daemon's own
-    // supervisor tick reconciling any residue left by that bounded ladder —
-    // is eventually consistent, not guaranteed by the time this loop starts.
-    // The documented worst case is STOP_GRACE_MS + 4×KILL_GRACE_MS (session
-    // ladder, then the task ladder) = 5_000 + 4*2_000 = 13s; budget 300 * 50ms
-    // (15s) to clear that worst case with explicit margin under CI load.
+    // awaited command above. The admission lock must also make cleanup win
+    // over any supervisor terminal/milestone write that races with it, so a
+    // dead process cannot leave a durable task record behind for the default
+    // 24-hour retention window. Keep a bounded scheduler margin here for the
+    // process observation and record-status reads after stop returns.
     let mut admitted_reaped = false;
     let mut last_task_status = serde_json::Value::Null;
     let mut last_process = admitted_process.clone();
