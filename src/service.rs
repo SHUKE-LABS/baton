@@ -5123,6 +5123,7 @@ mod imp {
             assert_eq!(claimed.key, format!("{task_id}-terminal"));
         }
 
+        #[cfg(target_os = "linux")]
         fn wait_for_zombie_group_descendant(child: &Child) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
