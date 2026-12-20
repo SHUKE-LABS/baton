@@ -86,6 +86,28 @@ fn integration_test_deadline_scale(raw_scale: Option<&str>) -> u64 {
         .unwrap_or(INTEGRATION_TEST_DEADLINE_DEFAULT_SCALE)
 }
 
+#[cfg(target_os = "linux")]
+fn copy_executable_in_child(source: &Path, destination: &Path) {
+    let output = Command::new("cp")
+        .args([source.as_os_str(), destination.as_os_str()])
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "copy executable from {} to {}: failed to run cp: {error}",
+                source.display(),
+                destination.display()
+            )
+        });
+    assert!(
+        output.status.success(),
+        "copy executable from {} to {} exited with {:?}; stderr: {}",
+        source.display(),
+        destination.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn integration_test_deadline_scale_uses_documented_base_and_domain() {
     assert_eq!(
@@ -4596,7 +4618,7 @@ fn service_start_recovers_after_absolute_path_binary_replacement() {
     let control_str = control.to_str().unwrap().to_string();
 
     let bin_path = root.path.join("baton-under-test");
-    std::fs::copy(env!("CARGO_BIN_EXE_baton"), &bin_path).expect("copy baton binary");
+    copy_executable_in_child(Path::new(env!("CARGO_BIN_EXE_baton")), &bin_path);
 
     let wait_for_live = || {
         let deadline = integration_test_deadline();
@@ -4631,8 +4653,7 @@ fn service_start_recovers_after_absolute_path_binary_replacement() {
     // already-open executable alive, but a fresh `current_exe()` now
     // resolves to the since-unlinked (deleted) inode.
     let replacement = root.path.join("baton-under-test.replacement");
-    std::fs::copy(env!("CARGO_BIN_EXE_baton"), &replacement)
-        .expect("copy replacement baton binary");
+    copy_executable_in_child(Path::new(env!("CARGO_BIN_EXE_baton")), &replacement);
     std::fs::rename(&replacement, &bin_path).expect("atomically replace the running binary");
 
     let start = Command::new(env!("CARGO_BIN_EXE_baton"))
@@ -4741,7 +4762,7 @@ fn service_start_recovers_after_bare_invocation_binary_replacement() {
     let path_dir = root.path.join("bin");
     std::fs::create_dir_all(&path_dir).expect("create PATH directory");
     let bin_path = path_dir.join("baton");
-    std::fs::copy(env!("CARGO_BIN_EXE_baton"), &bin_path).expect("copy baton binary");
+    copy_executable_in_child(Path::new(env!("CARGO_BIN_EXE_baton")), &bin_path);
     let control_str = control.to_str().unwrap().to_string();
 
     // Deliberately not chaining onto the ambient `$PATH`: a dev machine or
@@ -4783,8 +4804,7 @@ fn service_start_recovers_after_bare_invocation_binary_replacement() {
     // case. The resident process's own `argv[0]` is the bare name "baton",
     // so recovery must go through a fresh `PATH` lookup at spawn time.
     let replacement = path_dir.join("baton.replacement");
-    std::fs::copy(env!("CARGO_BIN_EXE_baton"), &replacement)
-        .expect("copy replacement baton binary");
+    copy_executable_in_child(Path::new(env!("CARGO_BIN_EXE_baton")), &replacement);
     std::fs::rename(&replacement, &bin_path).expect("atomically replace the PATH binary");
 
     let start = Command::new(env!("CARGO_BIN_EXE_baton"))
