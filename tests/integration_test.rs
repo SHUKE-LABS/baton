@@ -7033,6 +7033,15 @@ fn service_task_start_claim_ack_cleanup_survives_client_loss() {
     );
     assert!(ack_path.is_file(), "acknowledgement survives client loss");
     assert!(claim_path.is_file(), "private claim survives client loss");
+    let claimed_response: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&claim_path).expect("read claimed task-start response"),
+    )
+    .expect("claimed task-start response is JSON");
+    let task_id = claimed_response["task_id"]
+        .as_str()
+        .expect("claimed task-start response has a task id")
+        .to_string();
+    let task_record_path = control.join("tasks").join(format!("{task_id}.json"));
 
     run_child.kill().expect("kill service after client loss");
     assert!(
@@ -7046,6 +7055,38 @@ fn service_task_start_claim_ack_cleanup_survives_client_loss() {
     restarted.stderr(Stdio::null());
     let mut restarted_child = restarted.spawn().expect("spawn restarted service run");
     wait_for_live();
+    // `service_running` becomes true when the control lock is held, before
+    // startup admission reconciliation has finished. Wait for its durable
+    // record boundary instead of treating the liveness probe as completion.
+    let reconciled_record = {
+        let deadline = integration_test_deadline();
+        loop {
+            let record: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&task_record_path).expect("read task record during restart"),
+            )
+            .expect("task record during restart is JSON");
+            if record["admission"] == "responded"
+                && !ack_path.exists()
+                && !claim_path.exists()
+                && !response_path.exists()
+            {
+                break record;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "restart did not finish task-start reconciliation (admission: {:?}, ack: {}, claim: {}, response: {})",
+                record["admission"],
+                ack_path.exists(),
+                claim_path.exists(),
+                response_path.exists()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert_eq!(
+        reconciled_record["admission"], "responded",
+        "restart finalizes the acknowledged task record"
+    );
     assert!(
         !ack_path.exists(),
         "restart cleans the durable acknowledgement"
