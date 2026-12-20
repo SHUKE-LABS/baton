@@ -10,10 +10,11 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.21.7 (2026-12-20)
+## v0.21.8 … v0.21.7 (2026-12-20)
 
 ### Other Changes
 - test: wait for task-start ack reconciliation (#418) (#423)
+- test(service): reap macOS grace-wait leader before probe (#424)
 
 ## v0.21.6 … v0.21.2 (2026-12-19)
 
