@@ -2056,6 +2056,10 @@ mod imp {
                 self.child.as_ref().expect("child fixture exists")
             }
 
+            fn child_mut(&mut self) -> &mut Child {
+                self.child.as_mut().expect("child fixture exists")
+            }
+
             fn id(&self) -> u32 {
                 self.child().id()
             }
@@ -5141,16 +5145,17 @@ mod imp {
         /// keeps the task's process group alive. The bounded wait avoids
         /// making the process-group regressions depend on scheduler timing.
         fn wait_for_group_descendant(running: &mut RunningTask) {
+            wait_for_group_descendant_child(
+                running.child.as_mut().expect("owned task child"),
+                running.record.pid,
+            );
+        }
+
+        fn wait_for_group_descendant_child(child: &mut Child, pid: u32) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let direct_exited = running
-                    .child
-                    .as_mut()
-                    .expect("owned task child")
-                    .try_wait()
-                    .expect("poll task child")
-                    .is_some();
-                if direct_exited && task_group_liveness(running.record.pid) == Liveness::Live {
+                let direct_exited = child.try_wait().expect("poll task child").is_some();
+                if direct_exited && task_group_liveness(pid) == Liveness::Live {
                     return;
                 }
                 assert!(
@@ -6436,11 +6441,10 @@ mod imp {
             let dir = TempDir::new("record-grace-non-linux-cache");
             let clock = FakeClock::new();
             let grace_ms = REHYDRATED_LIVENESS_CACHE_MS * 4 + POLL_INTERVAL_MS;
-            // The leader holds its exit on this gate. `spawn_running_task`
-            // records the start identity by probing `ps` *after* spawn, and a
-            // zombie yields no identity at all: a leader that exits first
-            // leaves a record whose zombie identity can never match, which
-            // resolves as `Unresolved` instead of reaching the group probe.
+            // Hold the leader's exit until `spawn_running_task` has recorded
+            // its identity, then reap it before the liveness assertion. This
+            // exercises the stable Gone -> group probe path while the
+            // background descendant keeps the process group alive.
             let gate = dir.path.join("leader-gate");
             let gate_arg = gate.display().to_string();
             assert!(
@@ -6468,13 +6472,15 @@ mod imp {
                 "task fixture recorded no start identity: the leader exited before its live probe"
             );
             fs::write(&gate, b"go").expect("release task fixture leader");
-            wait_for_zombie_group_descendant(task_cleanup.child());
+            wait_for_group_descendant_child(task_cleanup.child_mut(), running.record.pid);
 
             reset_group_scan_count();
             assert_eq!(
                 task_execution_liveness_after_retry(&running.record, POLL_INTERVAL_MS),
                 Liveness::Live,
-                "the retry helper recognizes the live descendant group"
+                "the retry helper recognizes the live descendant group; group scans: {}; direct probe: {:?}",
+                group_scan_count(),
+                process_probe(running.record.pid)
             );
             assert_eq!(
                 group_scan_count(),
