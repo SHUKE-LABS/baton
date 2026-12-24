@@ -13,17 +13,17 @@
 //! verb performs, so the two share one source of truth (the verb delegates
 //! here); the CLI layers the `BATON_EVENT_LOG` side trail on top.
 
-use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::child_output::{ChildOutput, Keep};
 use crate::error::{BatonError, Result};
 #[cfg(feature = "local")]
 use crate::events::ExchangeMeta;
@@ -846,139 +846,35 @@ const STDOUT_TRUNCATION_MARKER: &str =
 /// truncated and a marker appended so the reader knows output was lost.
 const MAX_STDERR_BYTES: usize = 1024 * 1024;
 
-/// How long one turn waits, in total, for the child's pipes to finish after
-/// the child is gone. Only a descendant still holding a pipe uses it up.
-const DRAIN_GRACE: Duration = Duration::from_secs(1);
-
 /// Longest interval between two checks for the child's exit. Checks start at
-/// 1 ms and back off to this, so short turns stay fast and long ones idle.
-const MAX_EXIT_POLL: Duration = Duration::from_millis(50);
+/// 1 ms and back off to this. It also bounds how late an exit is noticed, and so
+/// how long a background process can still add to the output after it.
+const MAX_EXIT_POLL: Duration = Duration::from_millis(10);
 
 /// Why a turn failed: the error variant and its message, to which the child's
 /// stderr is appended once collected.
 type TurnFailure = (fn(String) -> BatonError, String);
 
-/// Bytes retained from one child pipe, within that pipe's cap.
-#[derive(Default)]
-struct Captured {
-    bytes: VecDeque<u8>,
-    truncated: bool,
-}
-
-impl Captured {
-    /// Appends stdout, dropping the oldest bytes beyond [`MAX_STDOUT_BYTES`].
-    fn push_keeping_tail(&mut self, chunk: &[u8]) {
-        self.bytes.extend(chunk);
-        let overflow = self.bytes.len().saturating_sub(MAX_STDOUT_BYTES);
-        if overflow > 0 {
-            self.bytes.drain(..overflow);
-            self.truncated = true;
-        }
-    }
-
-    /// Appends stderr, dropping the newest bytes beyond [`MAX_STDERR_BYTES`].
-    fn push_keeping_head(&mut self, chunk: &[u8]) {
-        let kept = chunk.len().min(MAX_STDERR_BYTES - self.bytes.len());
-        self.bytes.extend(&chunk[..kept]);
-        self.truncated |= kept < chunk.len();
-    }
-
-    fn into_text(self) -> String {
-        String::from_utf8_lossy(&Vec::from(self.bytes)).into_owned()
-    }
-}
-
-/// A child output pipe being drained on its own thread.
-struct PipeReader {
-    name: &'static str,
-    /// `None` once taken; the thread then discards what it reads.
-    captured: Arc<Mutex<Option<Captured>>>,
-    finished: mpsc::Receiver<std::io::Result<()>>,
-    eof: bool,
-}
-
-impl PipeReader {
-    fn spawn(
-        name: &'static str,
-        mut pipe: impl Read + Send + 'static,
-        push: fn(&mut Captured, &[u8]),
-    ) -> Self {
-        let captured = Arc::new(Mutex::new(Some(Captured::default())));
-        let shared = Arc::clone(&captured);
-        let (finished_tx, finished) = mpsc::channel();
-        thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            let result = loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break Ok(()),
-                    Ok(n) => {
-                        let mut captured = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(captured) = captured.as_mut() {
-                            push(captured, &chunk[..n]);
-                        }
-                    }
-                    Err(err) => break Err(err),
-                }
-            };
-            let _ = finished_tx.send(result);
-        });
-        Self {
-            name,
-            captured,
-            finished,
-            eof: false,
-        }
-    }
-
-    /// Waits up to `timeout` for EOF. Running out of time is not a failure;
-    /// `self.eof` tells the two apart.
-    fn wait_eof(&mut self, timeout: Duration) -> std::result::Result<(), TurnFailure> {
-        if self.eof {
-            return Ok(());
-        }
-        match self.finished.recv_timeout(timeout) {
-            Ok(Ok(())) => {
-                self.eof = true;
-                Ok(())
-            }
-            Ok(Err(err)) => Err((
-                BatonError::Io,
-                format!("could not read child {}: {err}", self.name),
-            )),
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err((
-                BatonError::Transport,
-                format!("child process {} reader terminated unexpectedly", self.name),
-            )),
-        }
-    }
-
-    /// Takes everything read so far. The thread keeps reading, and discards,
-    /// until EOF: closing the pipe instead would break a background process
-    /// that still writes to it.
-    fn take(&self) -> Captured {
-        self.captured
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default()
-    }
-}
-
-/// Waits up to `timeout` for the stdin writer's result. A broken pipe only
-/// means the child did not read its whole input, which is its own choice; any
-/// other write error fails the turn.
+/// Checks for a failed stdin write, without waiting for the writer. A broken
+/// pipe only means the child did not read its whole input, which is its own
+/// choice; any other write error fails the turn.
 fn stdin_write_failure(
     written: &mpsc::Receiver<std::io::Result<()>>,
-    timeout: Duration,
 ) -> std::result::Result<(), TurnFailure> {
-    match written.recv_timeout(timeout) {
+    match written.try_recv() {
         Ok(Err(err)) if err.kind() != std::io::ErrorKind::BrokenPipe => Err((
             BatonError::Io,
             format!("could not write to child stdin: {err}"),
         )),
         _ => Ok(()),
     }
+}
+
+fn stdout_read_failure(err: std::io::Error) -> TurnFailure {
+    (
+        BatonError::Io,
+        format!("could not read child stdout: {err}"),
+    )
 }
 
 /// Appends `token` to the raw `cmd /D /S /C` tail while preserving the token
@@ -1107,10 +1003,9 @@ fn append_windows_msvc_arg(line: &mut String, token: &str) {
 /// which `envs` alone cannot express (it only sets/overrides).
 ///
 /// The turn ends when the direct child exits, not at pipe EOF, which a
-/// background process that inherited the pipes can withhold forever. The pipes
-/// then get one shared [`DRAIN_GRACE`] to finish, and whatever was read by then
-/// is the output. Such a background process is left running, and what it writes
-/// later is discarded.
+/// background process that inherited the pipes can withhold forever. What the
+/// pipes hold at that point is the last of the output. Such a background process
+/// is left running, and what it writes later is discarded.
 ///
 /// Stdin, stdout and stderr each have their own thread, so no order of reads
 /// and writes in the child can deadlock against a full pipe, and `read_timeout`
@@ -1198,15 +1093,15 @@ fn capture_child_output(
     };
     let started = Instant::now();
 
-    let mut stdout = PipeReader::spawn(
-        "stdout",
+    let mut stdout = ChildOutput::spawn(
         child.stdout.take().expect("child stdout is piped"),
-        Captured::push_keeping_tail,
+        MAX_STDOUT_BYTES,
+        Keep::Tail,
     );
-    let mut stderr = PipeReader::spawn(
-        "stderr",
+    let mut stderr = ChildOutput::spawn(
         child.stderr.take().expect("child stderr is piped"),
-        Captured::push_keeping_head,
+        MAX_STDERR_BYTES,
+        Keep::Head,
     );
     // Never joined: a descendant holding the read end can block it for good.
     let (written_tx, written) = mpsc::channel();
@@ -1231,7 +1126,7 @@ fn capture_child_output(
                 ));
             }
         }
-        if let Err(failure) = stdin_write_failure(&written, Duration::ZERO) {
+        if let Err(failure) = stdin_write_failure(&written) {
             break Err(failure);
         }
         let mut tick = poll;
@@ -1246,14 +1141,14 @@ fn capture_child_output(
             tick = tick.min(remaining);
         }
         poll = (poll * 2).min(MAX_EXIT_POLL);
-        if stdout.eof {
+        if stdout.at_eof() {
             thread::sleep(tick);
         } else {
             // EOF usually means the child is exiting, so it cuts the wait short.
-            if let Err(failure) = stdout.wait_eof(tick) {
-                break Err(failure);
+            if let Err(err) = stdout.wait_eof(tick) {
+                break Err(stdout_read_failure(err));
             }
-            if stdout.eof {
+            if stdout.at_eof() {
                 poll = Duration::from_millis(1);
             }
         }
@@ -1263,27 +1158,21 @@ fn capture_child_output(
         let _ = child.wait();
     }
 
-    let drain_end = Instant::now() + DRAIN_GRACE;
-    let grace_left = || drain_end.saturating_duration_since(Instant::now());
-    let drained = stdout.wait_eof(grace_left());
-    // Stderr is only a diagnostic, so failing to read it does not fail a turn.
-    let _ = stderr.wait_eof(grace_left());
-    let fed = stdin_write_failure(&written, grace_left());
-
     // Take both even on failure, so neither reader keeps buffering.
-    let stdout = stdout.take();
-    let stderr = {
-        let captured = stderr.take();
-        let truncated = captured.truncated;
-        let mut text = captured.into_text();
-        if truncated {
-            text.push_str("\n[truncated at 1 MiB]");
-        }
-        text
+    let (stdout, stdout_read) = stdout.take();
+    // Stderr is only a diagnostic, so failing to read it does not fail a turn.
+    let (stderr, _) = stderr.take();
+    let stderr_marker = if stderr.truncated {
+        "\n[truncated at 1 MiB]"
+    } else {
+        ""
     };
+    let stderr = stderr.into_text() + stderr_marker;
 
     let outcome: std::result::Result<(), TurnFailure> = match waited {
-        Ok(status) if status.success() => drained.and(fed),
+        Ok(status) if status.success() => stdout_read
+            .map_err(stdout_read_failure)
+            .and_then(|()| stdin_write_failure(&written)),
         Ok(status) => Err((
             BatonError::Transport,
             format!("child process exited with {status}"),
@@ -2504,12 +2393,10 @@ mod tests {
     }
 
     /// Asserts a turn whose agent left a pipe-holding background process
-    /// delivered `the answer` promptly. The lower bound proves the pipe really
-    /// was still held: a turn that saw EOF would not use up the grace period.
+    /// delivered `the answer` promptly.
     fn assert_answered_despite_held_pipe(response: &MessageEnvelope, elapsed: Duration) {
         assert_eq!(response.kind, MessageKind::Response, "{}", response.body);
         assert_eq!(response.body.trim(), "the answer");
-        assert!(elapsed >= DRAIN_GRACE, "pipe was not held: {elapsed:?}");
         assert!(elapsed < Duration::from_secs(3), "too slow: {elapsed:?}");
     }
 
@@ -2545,6 +2432,48 @@ mod tests {
             assert_answered_despite_held_pipe(&response, elapsed);
             assert!(was_alive, "the background process must be left running");
         }
+    }
+
+    /// What a background process writes after the agent exited is not part of
+    /// the reply, and the process does not find its pipe closed: it would die
+    /// of SIGPIPE before creating `wrote`.
+    #[test]
+    fn external_agent_reply_excludes_output_written_after_exit() {
+        let dir = TempDir::new("ext-late-output");
+        let participant = external_agent(
+            "(sleep 0.5; printf late; echo late >&2; echo > wrote) & printf answer",
+            &dir.path,
+            Duration::from_secs(10),
+        );
+
+        let response = participant.respond(&request_with_body("m-req-1", "go"));
+
+        assert_eq!(response.kind, MessageKind::Response, "{}", response.body);
+        assert_eq!(response.body, "answer");
+        let wrote = dir.path.join("wrote");
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while !wrote.exists() && Instant::now() < give_up {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(wrote.exists(), "the late writer must not be disturbed");
+    }
+
+    /// Only a broken pipe is forgiven; any other stdin write error fails the
+    /// turn.
+    #[test]
+    fn stdin_write_failure_forgives_only_a_broken_pipe() {
+        let check = |result: std::io::Result<()>| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(result).expect("receiver is alive");
+            stdin_write_failure(&rx)
+        };
+
+        assert!(check(Ok(())).is_ok());
+        assert!(check(Err(std::io::ErrorKind::BrokenPipe.into())).is_ok());
+
+        let (kind, message) = check(Err(std::io::Error::other("disk on fire"))).unwrap_err();
+        assert!(matches!(kind(String::new()), BatonError::Io(_)));
+        assert_eq!(message, "could not write to child stdin: disk on fire");
     }
 
     /// Windows counterpart, through the `cmd` launch path. The background

@@ -56,11 +56,12 @@ result. Everything the agent wrote before exiting is part of the reply.
 
 A background process the agent leaves behind (a dev server, a watcher) does not
 hold the turn open and is left running after a successful turn. Its output is
-not part of the reply: if it still holds the agent's stdout or stderr, Baton
-waits one second for remaining output, then replies and discards whatever comes
-later. Redirect a background process's output (e.g. `server >server.log 2>&1 &`)
-to avoid that wait and to keep anything it prints in that second out of the
-reply.
+not part of the reply: Baton replies as soon as the agent exits and discards
+whatever arrives on the agent's stdout or stderr afterwards. Baton cannot tell
+apart output written to the same stdout *before* the agent exits, so redirect a
+background process's output (e.g. `server >server.log 2>&1 &`). For the same
+reason a wrapper that passes its stdout through a helper process must wait for
+that helper before exiting.
 
 ## Reply shape: the output adapter
 
