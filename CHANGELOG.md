@@ -10,6 +10,11 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
+## v0.21.10 (2026-12-24)
+
+### Fixes
+- fix(serve): end an agent turn on process exit, not pipe EOF (#426) (#432)
+
 ## v0.21.9 … v0.21.7 (2026-12-20)
 
 ### Other Changes
