@@ -85,13 +85,13 @@ jobs:
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
-          - runner: macos-15-intel
+          # The organization's own Macs: GitHub can leave a macOS job queued
+          # until it gives up, and publish needs every row. This repository is
+          # public, so no job that a pull_request can start may use these
+          # runners. They are persistent and have no gh or jq.
+          - runner: [self-hosted, macOS, X64]
             target: x86_64-apple-darwin
             archive: tar.gz
-          # The organization's own Mac: GitHub can leave an arm64 macOS job
-          # queued until it gives up, and publish needs every row. This
-          # repository is public, so no job that a pull_request can start may
-          # use this runner. It is persistent and has no gh or jq.
           - runner: [self-hosted, macOS, ARM64]
             target: aarch64-apple-darwin
             archive: tar.gz

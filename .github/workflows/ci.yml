@@ -23,11 +23,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Intel macOS on purpose: GitHub can leave a job for its arm64 macOS
-        # image queued until it gives up, and a pull request job may not use the
-        # organization's own arm64 Mac (see release.yml).
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
+        os: [ubuntu-latest, macos, windows-latest]
+    # macOS runs on the organization's own Mac: GitHub can leave a macOS job
+    # queued until it gives up. A pull request from a fork stays on a hosted
+    # image, because this repository is public and that Mac is persistent. A fork
+    # can edit this line, so the real guard is the repository setting that every
+    # external contributor's run needs approval.
+    runs-on: >-
+      ${{ matrix.os != 'macos' && matrix.os
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name != github.repository
+      && 'macos-15-intel'
+      || fromJSON('["self-hosted", "mac-build"]') }}
     steps:
       - uses: actions/checkout@v5
 
@@ -38,6 +45,10 @@ jobs:
 
       - name: Cache cargo registry & target
         uses: Swatinem/rust-cache@v2
+        with:
+          # The cleanup deletes rustup from $CARGO_HOME/bin, which a self-hosted
+          # machine still needs for its next job.
+          cache-bin: ${{ runner.environment != 'self-hosted' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
