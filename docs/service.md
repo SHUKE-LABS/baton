@@ -382,7 +382,9 @@ status exposes three identity outcomes:
 
 - `live` means the process is present and its PID identity is corroborated.
 - `dead` means the PID is absent, a zombie, or positively belongs to a
-  different process. Dead records may be removed.
+  different process. Dead records may be removed. On Windows, a recorded Job
+  Object must also be empty or destroyed, and a PID that belongs to a
+  different process is `dead` only when there is a Job Object to confirm it.
 - `unresolved` means the PID exists but the available identity evidence is
   unreadable or insufficient. It is fail-closed: no signal, removal, or failed
   terminal state is inferred from it.
@@ -429,8 +431,11 @@ The resolution ladder is platform-specific:
 
 - On Windows, `GetProcessTimes` supplies the creation-time start key. A live
   PID with a matching key is `live` regardless of whether its recorded Job
-  Object name resolves; a missing, inaccessible, or mismatched key is
-  `unresolved`. The Job Object is a
+  Object name resolves; a missing or inaccessible key is `unresolved`. A
+  mismatched key proves that the recorded process exited and Windows reused
+  its PID, so the recorded Job Object decides, as it does for an absent PID:
+  active processes mean `live`, an empty or destroyed job means `dead`, and a
+  failed query, or no recorded job, means `unresolved`. The Job Object is a
   signaling and descendant-reachability preference, not part of process
   identity. Task Job Object handles are inherited by the task process so the
   named object normally remains available for startup re-adoption while the
@@ -438,7 +443,7 @@ The resolution ladder is platform-specific:
   cancellation, timeout, stop, and cleanup terminate only the recorded PID,
   and only when its creation-time key matches on the termination handle
   itself, warning that descendants may survive. A PID whose identity cannot
-  be corroborated remains fail-closed and is never signalled.
+  be corroborated, or whose key does not match, is never signalled.
 
 New macOS records retain `started_at` as the operator-readable UTC string and
 also persist `start_epoch_secs`; the field's presence is the format-version
@@ -638,11 +643,11 @@ when the supervisor initiated that outcome. On Windows, the equivalent Job
 Object active-process count continues to define the drain boundary while the
 recorded PID is still live. A missing Job Object no longer changes a matching
 *live* PID to `unresolved`; it only changes termination from tree-wide to
-PID-only, with a descendants-may-survive warning. Once the recorded PID is
-itself gone, a Job Object confirmed destroyed — its name no longer resolves
-because the object itself is gone, not because the probe failed — means the
-whole tracked tree, including the last handle that kept the object alive,
-has already exited; that is recorded as `failed` with `exit_code: null`, the
+PID-only, with a descendants-may-survive warning. Once the recorded process
+is itself gone, whether its PID is absent or reused by another process, a Job
+Object confirmed destroyed — its name no longer resolves because the object
+itself is gone, not because the probe failed — means the whole tracked tree,
+including the last handle that kept the object alive, has already exited; that is recorded as `failed` with `exit_code: null`, the
 same as the Unix drained-group case, rather than left `unresolved`. A
 transient probe failure (e.g. access denied) does not imply the tree
 exited: it stays `unresolved` and retries under the same fail-closed ladder.
