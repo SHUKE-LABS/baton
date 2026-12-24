@@ -167,7 +167,7 @@ jobs:
   publish:
     needs: [tag, build]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: write
       id-token: write
@@ -285,31 +285,10 @@ jobs:
           NPM_CONFIG_LOGLEVEL: verbose
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          npm_tarballs=(
-            "shukelabs-baton-linux-x64-${version}.tgz"
-            "shukelabs-baton-linux-arm64-${version}.tgz"
-            "shukelabs-baton-darwin-x64-${version}.tgz"
-            "shukelabs-baton-darwin-arm64-${version}.tgz"
-            "shukelabs-baton-win32-x64-${version}.tgz"
-            "shukelabs-baton-${version}.tgz"
-          )
-
-          # npm has no multi-package transaction. All six packages and their
-          # checksums are preflighted before this loop; publish the root last
-          # so an early failure never exposes an installable root without its
-          # native platform packages. A failure reports exactly what was
-          # published so the release can be repaired without guessing.
-          published=()
-          for tarball in "${npm_tarballs[@]}"; do
-            if npm publish --access public --ignore-scripts "./npm-tarballs/${tarball}"; then
-              published+=("${tarball}")
-            else
-              echo "::error::npm publish failed after ${#published[@]} of ${#npm_tarballs[@]} packages"
-              printf 'published before failure: %s\n' "${published[*]:-none}"
-              exit 1
-            fi
-          done
+          # Waits up to 30 minutes for npm to serve every platform package
+          # before it publishes the root. If it hits that limit, re-run the
+          # failed job: packages that npm already serves are skipped.
+          bash scripts/release.sh publish-npm-packages "${RELEASE_TAG#v}" npm-tarballs
 
       - name: Stage and publish release
         shell: bash

@@ -826,6 +826,127 @@ release_npm_write_checksums() {
     (cd -- "${tarball_dir}" && release_sha256_check "${checksum_dir}/${checksum_name}")
 }
 
+# Print the registry's HTTP status for one package version; 000 means the
+# request itself failed.
+release_npm_version_status() {
+    local package="${1}" version="${2}"
+    local registry="${BATON_NPM_REGISTRY:-https://registry.npmjs.org}"
+
+    curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+        "${registry}/@shukelabs/${package}/${version}" || true
+}
+
+# Return 0 when npm serves the version, 1 when it does not, and 2 when the
+# registry gives no clear answer, so the caller does not publish on a guess.
+release_npm_is_served() {
+    local package="${1}" version="${2}" interval="${3}" status="" attempt
+
+    for attempt in 1 2 3 4 5; do
+        (( attempt == 1 )) || sleep "${interval}"
+        status="$(release_npm_version_status "${package}" "${version}")"
+        case "${status}" in
+            200) return 0 ;;
+            404) return 1 ;;
+        esac
+    done
+    printf '::error::could not determine whether npm serves @shukelabs/%s@%s (HTTP %s)\n' \
+        "${package}" "${version}" "${status}" >&2
+    return 2
+}
+
+# Poll until npm serves every named package. The deadline is a value of SECONDS.
+release_npm_wait_served() {
+    local version="${1}" interval="${2}" deadline="${3}" package
+    local -a pending=() missing=()
+    shift 3
+    pending=("$@")
+
+    while :; do
+        missing=()
+        for package in "${pending[@]}"; do
+            [[ "$(release_npm_version_status "${package}" "${version}")" == '200' ]] || \
+                missing+=("${package}")
+        done
+        (( ${#missing[@]} > 0 )) || return 0
+        if (( SECONDS >= deadline )); then
+            printf '::error::npm does not serve these packages at %s within the limit: %s\n' \
+                "${version}" "${missing[*]/#/@shukelabs/}" >&2
+            return 1
+        fi
+        pending=("${missing[@]}")
+        sleep "${interval}"
+    done
+}
+
+# Publish one package unless npm already serves it. On a rerun, an earlier
+# attempt may have handed npm a version that it does not serve yet, and npm then
+# rejects the publish. The error text does not separate that from a real
+# failure, so a failed publish on a rerun is left for the caller's wait to
+# decide. On the first attempt every failure is final.
+release_npm_publish_package() {
+    local package="${1}" version="${2}" tarball_dir="${3}" interval="${4}"
+    local tarball="shukelabs-${package}-${version}.tgz" served=0
+
+    release_npm_is_served "${package}" "${version}" "${interval}" || served="$?"
+    case "${served}" in
+        0)
+            printf 'skipped, npm already serves it: @shukelabs/%s@%s\n' "${package}" "${version}"
+            return 0
+            ;;
+        1) ;;
+        *) return 1 ;;
+    esac
+
+    if npm publish --access public --ignore-scripts "./${tarball_dir}/${tarball}"; then
+        printf 'published: @shukelabs/%s@%s\n' "${package}" "${version}"
+        return 0
+    fi
+    if (( ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
+        printf '::warning::npm publish failed for @shukelabs/%s@%s; waiting in case an earlier attempt published it\n' \
+            "${package}" "${version}" >&2
+        return 0
+    fi
+    printf '::error::npm publish failed for @shukelabs/%s@%s\n' "${package}" "${version}" >&2
+    return 1
+}
+
+# Publish the staged tarballs, the root package only after npm serves every
+# platform package. npm accepts a publish before it serves the version and
+# makes packages visible in any order, so publish order alone would let an
+# install get the new root without its native binary. The tarball directory
+# must be relative to the current directory. One deadline covers the whole
+# command.
+release_npm_publish_packages() {
+    local version="${1:-}" tarball_dir="${2:-}" package
+    local package_key _target _os _cpu _archive _binary
+    local interval="${BATON_NPM_POLL_INTERVAL:-15}"
+    local deadline="$(( SECONDS + ${BATON_NPM_WAIT_LIMIT:-1800} ))"
+    local -a platforms=()
+
+    release_validate_version "${version}" || return 1
+    while IFS='|' read -r package_key _target _os _cpu _archive _binary; do
+        platforms+=("baton-${package_key}")
+    done < <(release_npm_platform_rows)
+    for package in "${platforms[@]}" baton; do
+        [[ -f "./${tarball_dir}/shukelabs-${package}-${version}.tgz" ]] || {
+            printf "release: npm tarball for '%s' not found in './%s'\n" \
+                "${package}" "${tarball_dir}" >&2
+            return 1
+        }
+    done
+
+    for package in "${platforms[@]}"; do
+        release_npm_publish_package "${package}" "${version}" "${tarball_dir}" "${interval}" || return 1
+    done
+    release_npm_wait_served "${version}" "${interval}" "${deadline}" "${platforms[@]}" || return 1
+
+    release_npm_publish_package baton "${version}" "${tarball_dir}" "${interval}" || return 1
+    # The first attempt ends here: npm accepted the root. On a rerun the publish
+    # may have failed, so only the registry can confirm the root.
+    (( ${GITHUB_RUN_ATTEMPT:-1} > 1 )) || return 0
+    release_npm_wait_served "${version}" "${interval}" "${deadline}" baton
+}
+
 release_create_tag() {
     local current_tag="" latest_tag="" subject="" bump_kind="" next_tag="" version=""
 
@@ -1133,6 +1254,7 @@ usage:
   scripts/release.sh stage-npm-packages <version> <archive-dir> <output-dir>
   scripts/release.sh verify-npm-packages <version> <package-dir>
   scripts/release.sh npm-checksums <tarball-dir> <checksum-path>
+  scripts/release.sh publish-npm-packages <version> <relative-tarball-dir>
   scripts/release.sh generate-changelog [output-path]
   scripts/release.sh generate-release-notes <tag>
 EOF
@@ -1172,6 +1294,9 @@ release_main() {
             ;;
         npm-checksums)
             release_npm_write_checksums "${1:-}" "${2:-}"
+            ;;
+        publish-npm-packages)
+            release_npm_publish_packages "${1:-}" "${2:-}"
             ;;
         generate-changelog)
             release_generate_changelog "${1:-CHANGELOG.md}"
