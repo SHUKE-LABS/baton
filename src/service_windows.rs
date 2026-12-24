@@ -1968,7 +1968,7 @@ mod tests {
         );
         assert_eq!(session_liveness(&session).0, Liveness::Live);
 
-        session.started_at = Some("different-process".to_string());
+        session.started_at = None;
         assert_eq!(session_liveness(&session).0, Liveness::Unresolved);
 
         session.started_at = Some(start_key.clone());
@@ -1982,7 +1982,7 @@ mod tests {
             Some(job_name.clone()),
         );
         assert_eq!(task_liveness(&task).0, Liveness::Live);
-        task.started_at = Some("different-process".to_string());
+        task.started_at = None;
         assert_eq!(task_liveness(&task).0, Liveness::Unresolved);
         task.started_at = Some(start_key);
         task.job = Some(fresh_job_name("missing-task"));
@@ -2005,8 +2005,7 @@ mod tests {
         // A gone PID whose Job Object name no longer resolves finalizes as
         // `Dead`: every call site already corroborated the PID gone, so a
         // destroyed/renamed Job Object cannot mean the process is still
-        // running. Only a still-live PID with mismatched identity (PID
-        // reuse) or an unreadable probe stays fail-closed `Unresolved`.
+        // running.
         let gone = session_record(
             1,
             Some("stale-process".to_string()),
@@ -2482,16 +2481,16 @@ mod tests {
     /// A gone-PID record with an unresolvable Job Object name is no longer
     /// this ladder's `Unresolved` case (see `job_tree_liveness`) — it now
     /// finalizes as `Dead` on the first non-force pass. The genuinely
-    /// fail-closed case that must still retain-then-force is a live,
-    /// identity-mismatched PID (standing in for PID reuse), so this test
-    /// spawns a real child and records a mismatched `started_at` for it.
+    /// fail-closed case that must still retain-then-force is a live PID the
+    /// record has no creation key for, so this test spawns a real child and
+    /// drops its `started_at`.
     #[test]
     fn unresolved_task_cleanup_retains_then_force_removes_record() {
         let _guard = serialize_forks_and_locks();
         let control = temp_control("unresolved-cleanup");
         let (mut child, job, job_name) = spawn_live_task_child(&control, "task-test");
         let mut record = live_task_record("svc-test", "task-test", child.id(), Some(job_name));
-        record.started_at = Some("mismatched-identity".to_string());
+        record.started_at = None;
         write_task_record(&control, &record).expect("write unresolved task");
 
         let mut admission = AdmissionGuard::acquire(&control).expect("admission lock");
@@ -2527,6 +2526,202 @@ mod tests {
         );
         let _ = terminate_job(job);
         let _ = child.wait();
+    }
+
+    /// A creation key no process has: paired with a live PID it stands in
+    /// for a record whose PID now belongs to another process.
+    const OTHER_PROCESS_KEY: &str = "0000000000000000";
+
+    fn tick_liveness(record: &TaskRecord, owner: Option<&JobHandle>) -> Liveness {
+        WindowsServicePlatform::task_liveness_for_tick(
+            record,
+            owner,
+            TaskLivenessMode::Rehydrated,
+            &mut WindowsTaskLivenessCache::default(),
+            0,
+            TaskLivenessRefresh::Forced,
+        )
+    }
+
+    #[test]
+    fn windows_identity_mismatch_is_judged_by_the_owner_handle_first() {
+        let _guard = serialize_forks_and_locks();
+        let control = temp_control("mismatch-owner");
+        let empty_job = create_job(&fresh_job_name("empty"), false).expect("create empty job");
+        let (mut child, active_job, active_name) = spawn_live_task_child(&control, "task-owner");
+        let missing_name = fresh_job_name("missing");
+
+        let judge = |owner: &JobHandle, name: Option<&str>| {
+            let record = task_record(
+                "svc-test",
+                std::process::id(),
+                Some(OTHER_PROCESS_KEY.to_string()),
+                name.map(str::to_string),
+            );
+            tick_liveness(&record, Some(owner))
+        };
+        let empty = [None, Some(active_name.as_str())].map(|name| judge(&empty_job, name));
+        let active = [None, Some(missing_name.as_str())].map(|name| judge(&active_job, name));
+
+        let _ = terminate_job(&active_job);
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(control);
+        assert_eq!(empty, [Liveness::Dead; 2], "an empty owned job is dead");
+        assert_eq!(active, [Liveness::Live; 2], "an active owned job is live");
+    }
+
+    #[test]
+    fn windows_identity_mismatch_is_judged_by_the_recorded_job_name() {
+        let _guard = serialize_forks_and_locks();
+        let control = temp_control("mismatch-name");
+        let empty_name = fresh_job_name("empty");
+        let _empty_job = create_job(&empty_name, false).expect("create empty job");
+        let (mut child, active_job, active_name) = spawn_live_task_child(&control, "task-name");
+
+        // The tick without an owner handle, a task probe, and a session probe.
+        let judge = |name: &str| {
+            let pid = std::process::id();
+            let key = Some(OTHER_PROCESS_KEY.to_string());
+            let task = task_record("svc-test", pid, key.clone(), Some(name.to_string()));
+            let session = session_record(pid, key, Some(name.to_string()));
+            [
+                tick_liveness(&task, None),
+                task_liveness(&task).0,
+                session_liveness(&session).0,
+            ]
+        };
+        let missing = judge(&fresh_job_name("missing"));
+        let empty = judge(&empty_name);
+        let active = judge(&active_name);
+
+        let _ = terminate_job(&active_job);
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(control);
+        assert_eq!(missing, [Liveness::Dead; 3], "a destroyed job is dead");
+        assert_eq!(empty, [Liveness::Dead; 3], "an empty job is dead");
+        assert_eq!(active, [Liveness::Live; 3], "an active job is live");
+    }
+
+    #[test]
+    fn windows_identity_mismatch_without_job_evidence_stays_unresolved() {
+        let pid = std::process::id();
+        let key = Some(OTHER_PROCESS_KEY.to_string());
+        let task = task_record("svc-test", pid, key.clone(), None);
+        assert_eq!(tick_liveness(&task, None), Liveness::Unresolved);
+        assert_eq!(task_liveness(&task).0, Liveness::Unresolved);
+        let session = session_record(pid, key, None);
+        assert_eq!(session_liveness(&session).0, Liveness::Unresolved);
+    }
+
+    /// The rest of the ladder, with injected probes because an unreadable
+    /// process and a failing job query cannot be forced on real ones.
+    #[test]
+    fn windows_identity_mismatch_leaves_the_other_probe_results_alone() {
+        use Liveness::{Dead, Live, Unresolved};
+        let present = || ProbeResult::Present("key".to_string());
+        for job in [Dead, Live, Unresolved] {
+            let with_job = |process, key| classify_record(process, key, Some(|| job));
+            assert_eq!(with_job(ProbeResult::Gone, Some("key")), job);
+            assert_eq!(with_job(ProbeResult::Unreadable, Some("key")), Unresolved);
+            assert_eq!(with_job(present(), Some("key")), Live);
+            assert_eq!(with_job(present(), None), Unresolved);
+        }
+        let without_job = |process, key| classify_record(process, key, None::<fn() -> Liveness>);
+        assert_eq!(without_job(ProbeResult::Gone, Some("key")), Dead);
+        assert_eq!(
+            without_job(ProbeResult::Unreadable, Some("key")),
+            Unresolved
+        );
+        assert_eq!(without_job(present(), Some("key")), Live);
+        assert_eq!(without_job(present(), None), Unresolved);
+        // A failing job query proves nothing about the tree either.
+        assert_eq!(
+            classify_record(present(), Some("other"), Some(|| Unresolved)),
+            Unresolved
+        );
+    }
+
+    #[test]
+    fn windows_identity_mismatch_stop_empties_the_job_and_spares_the_pid() {
+        let _guard = serialize_forks_and_locks();
+        let control = temp_control("mismatch-stop");
+        let (mut member, job, job_name) = spawn_live_task_child(&control, "task-member");
+        let (mut bystander, bystander_job, _) = spawn_live_task_child(&control, "task-bystander");
+        let mut record = live_task_record("svc-test", "task-test", bystander.id(), Some(job_name));
+        record.started_at = Some(OTHER_PROCESS_KEY.to_string());
+        write_task_record(&control, &record).expect("write mismatched task");
+
+        let mut admission = AdmissionGuard::acquire(&control).expect("admission lock");
+        let (residue, _) =
+            reap_session_tasks_with_wait(&mut admission, "svc-test", false, wait_while_task_alive)
+                .expect("stop mismatched task");
+        drop(admission);
+        let active = active_job_processes(&job).expect("query task job");
+        let removed = read_task_record(&control, "task-test")
+            .expect("read stopped task")
+            .is_none();
+
+        let _ = terminate_job(&job);
+        let _ = member.wait();
+        assert_alive_then_kill(&mut bystander, &bystander_job, "a stop");
+        let _ = fs::remove_dir_all(control);
+        assert_eq!(active, 0, "the stop terminates the task's own job");
+        assert!(residue.is_empty(), "{residue:?}");
+        assert!(removed, "the stopped task's record is removed");
+    }
+
+    #[test]
+    fn windows_identity_mismatch_with_a_destroyed_job_signals_nothing() {
+        let _guard = serialize_forks_and_locks();
+        let control = temp_control("mismatch-destroyed");
+        let (mut bystander, bystander_job, _) = spawn_live_task_child(&control, "task-bystander");
+        let missing_name = fresh_job_name("missing");
+        for signal in [TerminationSignal::Term, TerminationSignal::Kill] {
+            for force in [false, true] {
+                terminate_record(
+                    Some(&missing_name),
+                    bystander.id(),
+                    Some(OTHER_PROCESS_KEY),
+                    signal,
+                    force,
+                )
+                .expect("terminate mismatched record");
+            }
+        }
+        assert_alive_then_kill(&mut bystander, &bystander_job, "a termination");
+        let _ = fs::remove_dir_all(control);
+    }
+
+    /// #439: a task that finished while the supervisor was down, and whose
+    /// PID another process holds by the time it restarts, still ends.
+    #[test]
+    fn windows_identity_mismatch_rehydrated_task_reaches_failed() {
+        let control = temp_control("mismatch-rehydrated");
+        let mut record = task_record(
+            "svc-test",
+            std::process::id(),
+            Some(OTHER_PROCESS_KEY.to_string()),
+            Some(fresh_job_name("missing")),
+        );
+        record.spec.callback.inbox = control.join("callback").display().to_string();
+        write_task_record(&control, &record).expect("write running task");
+
+        let clock = FakeClock::new();
+        let mut tasks = task_tick::rehydrate_tasks::<WindowsServicePlatform>(
+            &control,
+            &clock,
+            DEFAULT_TASK_RETENTION_MS,
+            None,
+        )
+        .expect("rehydrate");
+        task_tick::tick_tasks(&control, &mut tasks, &clock);
+
+        let ended = read_task_record(&control, &record.id)
+            .expect("read ended task")
+            .expect("ended task is retained");
+        let _ = fs::remove_dir_all(control);
+        assert_eq!(ended.state, TaskState::Failed);
+        assert_eq!(ended.exit_code, None);
     }
 
     /// #382: a task record whose creation key mismatches its live PID and
