@@ -39,6 +39,7 @@ pub mod model;
 pub mod outcome;
 pub mod participant;
 pub mod pick;
+mod process_tree;
 pub mod registry;
 pub mod roles;
 pub mod service;

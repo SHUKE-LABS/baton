@@ -8492,6 +8492,12 @@ mod imp {
 mod imp;
 
 #[cfg(windows)]
+pub(crate) use imp::{
+    JobHandle, active_job_processes, assign_job_to_child, create_job, fresh_job_name,
+    job_process_ids, resume_initial_thread, terminate_job,
+};
+
+#[cfg(windows)]
 pub fn adopt_windows_service_job() -> Result<()> {
     imp::adopt_service_job()
 }

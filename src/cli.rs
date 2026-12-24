@@ -8578,6 +8578,100 @@ mod tests {
         );
     }
 
+    /// Runs serve's loop over a turn that times out under `fault` and the next
+    /// message. The first is answered with the timeout error, within bounds,
+    /// and the second normally. Returns the warnings written to stderr.
+    fn drain_past_a_failed_tree_kill(
+        tag: &str,
+        fault: crate::process_tree::testing::Fault,
+    ) -> Vec<String> {
+        const READ_TIMEOUT: Duration = Duration::from_secs(3);
+        let root = TempRoot::new(tag);
+        let inbox = root.path.join("inbox");
+        let outbox = root.path.join("outbox");
+        let mailbox = Mailbox::open(&inbox).expect("open mailbox");
+        // `exec` leaves no descendant behind on Unix when the scan fails.
+        let agent = crate::participant::ExternalAgentParticipant::new(
+            "sh",
+            [
+                "-c",
+                "read -r body; [ \"$body\" = hang ] && exec sleep 10; echo \"answered $body\"",
+            ],
+            std::iter::empty::<(String, String)>(),
+            &root.path,
+            crate::participant::OutputAdapter::Raw,
+            Some(READ_TIMEOUT),
+        );
+        let injected = crate::process_tree::testing::inject(fault);
+        let deliver = |id: &str, body: &str| {
+            mailbox
+                .deliver(&request_with_id(id, body))
+                .expect("deliver");
+        };
+        deliver("m-1", "hang\n");
+        // Claims are oldest first, so give the second a later timestamp.
+        std::thread::sleep(Duration::from_millis(20));
+        deliver("m-2", "again\n");
+
+        let started = std::time::Instant::now();
+        let drained = drain_mailbox(
+            &mailbox,
+            &outbox,
+            &agent,
+            &mut NoopSink,
+            &test_meta(),
+            None,
+            None,
+            &inbox,
+            None,
+            1,
+            &mut crate::outcome::ServeOutcomeSummary::zeroed(0),
+            true,
+        )
+        .expect("drain");
+        // Two turns and one bounded kill, with room for a loaded machine.
+        assert!(started.elapsed() < READ_TIMEOUT * 2 + Duration::from_secs(3));
+        assert!(matches!(drained, Drain::Drained(2)));
+
+        let reply = |id: &str| -> MessageEnvelope {
+            let raw = std::fs::read(outbox.join(format!("{id}.json"))).expect("read reply");
+            serde_json::from_slice(&raw).expect("reply is an envelope")
+        };
+        let first = reply("m-1");
+        assert_eq!(first.kind, MessageKind::Error);
+        assert!(first.body.contains("read timeout"), "{}", first.body);
+        let second = reply("m-2");
+        assert_eq!(second.kind, MessageKind::Response, "{}", second.body);
+        assert_eq!(second.body.trim(), "answered again");
+        injected.warnings()
+    }
+
+    #[test]
+    fn drain_mailbox_survives_a_failed_process_scan() {
+        use crate::process_tree::testing::{Fault, SCAN_ERROR};
+        let warnings = drain_past_a_failed_tree_kill("tree-scan-error", Fault::ScanError);
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.starts_with("warning: ") && line.contains(SCAN_ERROR)),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn drain_mailbox_survives_a_descendant_that_cannot_be_killed() {
+        use crate::process_tree::testing::Fault;
+        // Above every platform's PID limit, so it names no real process.
+        const PID: u32 = 2_000_000_000;
+        let warnings = drain_past_a_failed_tree_kill("tree-survivor", Fault::Survivor(PID));
+        assert!(
+            warnings
+                .iter()
+                .any(|line| line.starts_with("warning: ") && line.contains(&PID.to_string())),
+            "{warnings:?}"
+        );
+    }
+
     /// A stop sentinel dropped before a claim makes the drain pass return
     /// `Stopped` without processing the still-pending message — the between-
     /// messages cooperative-stop check.
