@@ -10,7 +10,7 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.22.3 … v0.21.10 (2026-12-24)
+## v0.22.4 … v0.21.10 (2026-12-24)
 
 ### Features
 - feat(pick): label, tail and message sessions that have no role (#431) (#447)
@@ -24,6 +24,7 @@ _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 - fix(pick): draw each line at column 0 within the terminal width (#429) (#441)
 - fix(pick): refresh every 5 s so a dead session shows as failed (#430) (#446)
 - fix(service): ignore other groups' process states in the macOS group scan (#451) (#452)
+- fix(service/windows): end a task whose PID was reused after it exited (#439) (#453)
 
 ### Other Changes
 - test(service): wait for process state in four racy tests (#433) (#449)
