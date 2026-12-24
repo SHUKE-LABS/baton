@@ -10,7 +10,10 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.21.16 … v0.21.10 (2026-12-24)
+## v0.22.0 … v0.21.10 (2026-12-24)
+
+### Features
+- feat(pick): label, tail and message sessions that have no role (#431) (#447)
 
 ### Fixes
 - fix(serve): end an agent turn on process exit, not pipe EOF (#426) (#432)
