@@ -23,6 +23,7 @@
 //! - [`error`] — shared error and result types.
 //! - [`cli`] — the command-line entry surface.
 
+mod child_output;
 pub mod cli;
 pub mod config;
 pub mod converse;

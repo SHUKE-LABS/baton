@@ -31,13 +31,14 @@ baton serve --inbox <dir> --outbox <dir> \
 - `--agent-arg <arg>` — a fixed argument passed on every run (repeatable), e.g.
   headless/role flags. The request body is delivered on the agent's **stdin**;
   the agent's final **stdout** becomes the reply body (see the output adapter
-  below).
+  below). An agent may ignore its stdin.
 - `--agent-cwd <dir>` — the working directory (a git worktree) for every run;
   defaults to the `serve` process's own cwd.
-- `--agent-timeout-ms <n>` — read timeout for one agent run (default `600000`).
+- `--agent-timeout-ms <n>` — read timeout for one agent run, counted from its
+  start and covering delivery of the request body (default `600000`).
   Generous by design: an agent run is many tool calls, not one provider turn.
   `0` is the explicit **no-deadline** mode (`#355`): the turn runs until the
-  agent finishes — no read deadline, no synthesized `transport error`, no child
+  agent process exits — no read deadline, no synthesized `transport error`, no child
   kill. Stopping a session mid-turn still works: the service-managed
   `service stop` / `service teardown` terminate the whole session process tree
   (Job Object on Windows, process group on Unix), while direct `serve --stop`
@@ -47,6 +48,20 @@ baton serve --inbox <dir> --outbox <dir> \
   as `crashed-stale` however long it runs. The per-role `max_runtime_ms` only
   calibrates the `overdue` alert on a suspiciously long (but live) turn; a team
   whose legitimate runs are long raises it to quiet that alert.
+
+## When a turn ends
+
+A turn ends when the agent process exits, and its exit status decides the
+result. Everything the agent wrote before exiting is part of the reply.
+
+A background process the agent leaves behind (a dev server, a watcher) does not
+hold the turn open and is left running after a successful turn. Its output is
+not part of the reply: Baton replies as soon as the agent exits and discards
+whatever arrives on the agent's stdout or stderr afterwards. Baton cannot tell
+apart output written to the same stdout *before* the agent exits, so redirect a
+background process's output (e.g. `server >server.log 2>&1 &`). For the same
+reason a wrapper that passes its stdout through a helper process must wait for
+that helper before exiting.
 
 ## Reply shape: the output adapter
 

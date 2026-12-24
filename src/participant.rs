@@ -13,8 +13,7 @@
 //! verb performs, so the two share one source of truth (the verb delegates
 //! here); the CLI layers the `BATON_EVENT_LOG` side trail on top.
 
-use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::child_output::{ChildOutput, Keep};
 use crate::error::{BatonError, Result};
 #[cfg(feature = "local")]
 use crate::events::ExchangeMeta;
@@ -846,6 +846,37 @@ const STDOUT_TRUNCATION_MARKER: &str =
 /// truncated and a marker appended so the reader knows output was lost.
 const MAX_STDERR_BYTES: usize = 1024 * 1024;
 
+/// Longest interval between two checks for the child's exit. Checks start at
+/// 1 ms and back off to this. It also bounds how late an exit is noticed, and so
+/// how long a background process can still add to the output after it.
+const MAX_EXIT_POLL: Duration = Duration::from_millis(10);
+
+/// Why a turn failed: the error variant and its message, to which the child's
+/// stderr is appended once collected.
+type TurnFailure = (fn(String) -> BatonError, String);
+
+/// Checks for a failed stdin write, without waiting for the writer. A broken
+/// pipe only means the child did not read its whole input, which is its own
+/// choice; any other write error fails the turn.
+fn stdin_write_failure(
+    written: &mpsc::Receiver<std::io::Result<()>>,
+) -> std::result::Result<(), TurnFailure> {
+    match written.try_recv() {
+        Ok(Err(err)) if err.kind() != std::io::ErrorKind::BrokenPipe => Err((
+            BatonError::Io,
+            format!("could not write to child stdin: {err}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn stdout_read_failure(err: std::io::Error) -> TurnFailure {
+    (
+        BatonError::Io,
+        format!("could not read child stdout: {err}"),
+    )
+}
+
 /// Appends `token` to the raw `cmd /D /S /C` tail while preserving the token
 /// through both parsers involved in a Windows `.cmd` launch. MSVC-style
 /// quoting is needed by the child CRT, while cmd metacharacters must be
@@ -961,8 +992,8 @@ fn append_windows_msvc_arg(line: &mut String, token: &str) {
 }
 
 /// Spawns `program` with `args`/`envs` (optionally in `cwd`), writes `payload`
-/// to its stdin, and returns `(stdout, stderr)` captured to EOF — the shared
-/// process machinery behind [`SubprocessParticipant`] and
+/// to its stdin, and returns the `(stdout, stderr)` it wrote before exiting —
+/// the shared process machinery behind [`SubprocessParticipant`] and
 /// [`ExternalAgentParticipant`].
 ///
 /// `env_removals` removes each named variable from the child's environment
@@ -971,17 +1002,22 @@ fn append_windows_msvc_arg(line: &mut String, token: &str) {
 /// thus guarantee a variable's absence (e.g. a role-less `BATON_ROLE`, #361),
 /// which `envs` alone cannot express (it only sets/overrides).
 ///
-/// Both stdout and stderr are drained on their own threads, started *before*
-/// the stdin write, so a child that emits before consuming all its input — or
-/// that writes more than a pipe buffer to stderr — cannot deadlock against a
-/// full pipe. Stdout is capped at [`MAX_STDOUT_BYTES`] with tail retention;
-/// stderr is capped at [`MAX_STDERR_BYTES`].
+/// The turn ends when the direct child exits, not at pipe EOF, which a
+/// background process that inherited the pipes can withhold forever. What the
+/// pipes hold at that point is the last of the output. Such a background process
+/// is left running, and what it writes later is discarded.
 ///
-/// A child that holds stdout open past `read_timeout` is killed and reaped;
-/// `None` (`read_timeout`) waits for stdout EOF with no deadline — termination
-/// then comes only from the caller's own stop/teardown of the parent process
-/// tree. Returns `Ok((stdout, stderr))` only when the child exits 0 (either
-/// string may be empty — the caller decides what empty means); a spawn failure,
+/// Stdin, stdout and stderr each have their own thread, so no order of reads
+/// and writes in the child can deadlock against a full pipe, and `read_timeout`
+/// covers the whole turn from spawn, including the stdin write. Stdout is capped
+/// at [`MAX_STDOUT_BYTES`] with tail retention; stderr is capped at
+/// [`MAX_STDERR_BYTES`].
+///
+/// A child still running at `read_timeout` is killed and reaped; `None` waits
+/// for its exit with no deadline — termination then comes only from the caller's
+/// own stop/teardown of the parent process tree. Returns `Ok((stdout, stderr))`
+/// only when the child exits 0 (either string may be empty — the caller decides
+/// what empty means), whether or not it read all of `payload`; a spawn failure,
 /// a non-zero exit (stderr folded into the message), a timeout, or an I/O error
 /// is an `Err`.
 fn capture_child_output(
@@ -1055,185 +1091,102 @@ fn capture_child_output(
             BatonError::Io(format!("could not spawn child process {program:?}: {err}"))
         })?
     };
+    let started = Instant::now();
 
-    // Drain stdout and stderr on their own threads, started *before* writing
-    // stdin, so a child that emits before consuming all its input — or that
-    // writes more than a pipe buffer to stderr — cannot deadlock.
-    let mut stdout_pipe = child.stdout.take().expect("child stdout is piped");
-    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let mut stdout = ChildOutput::spawn(
+        child.stdout.take().expect("child stdout is piped"),
+        MAX_STDOUT_BYTES,
+        Keep::Tail,
+    );
+    let mut stderr = ChildOutput::spawn(
+        child.stderr.take().expect("child stderr is piped"),
+        MAX_STDERR_BYTES,
+        Keep::Head,
+    );
+    // Never joined: a descendant holding the read end can block it for good.
+    let (written_tx, written) = mpsc::channel();
+    let mut stdin = child.stdin.take().expect("child stdin is piped");
+    let payload = payload.to_vec();
     thread::spawn(move || {
-        let result = (|| {
-            let mut buf = VecDeque::with_capacity(MAX_STDOUT_BYTES);
-            let mut chunk = [0u8; 8192];
-            let mut truncated = false;
-            loop {
-                match stdout_pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if n >= MAX_STDOUT_BYTES {
-                            buf.clear();
-                            buf.extend(&chunk[n - MAX_STDOUT_BYTES..n]);
-                            truncated = true;
-                        } else {
-                            let overflow =
-                                buf.len().saturating_add(n).saturating_sub(MAX_STDOUT_BYTES);
-                            if overflow > 0 {
-                                truncated = true;
-                                for _ in 0..overflow {
-                                    let _ = buf.pop_front();
-                                }
-                            }
-                            buf.extend(&chunk[..n]);
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-
-            let tail: Vec<u8> = buf.into_iter().collect();
-            if truncated {
-                let mut output = Vec::with_capacity(STDOUT_TRUNCATION_MARKER.len() + tail.len());
-                output.extend_from_slice(STDOUT_TRUNCATION_MARKER.as_bytes());
-                output.extend_from_slice(&tail);
-                Ok(output)
-            } else {
-                Ok(tail)
-            }
-        })();
-        let _ = stdout_tx.send(result);
+        let result = stdin.write_all(&payload);
+        // Close the pipe so the child sees EOF.
+        drop(stdin);
+        let _ = written_tx.send(result);
     });
 
-    let mut stderr_pipe = child.stderr.take().expect("child stderr is piped");
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = vec![0u8; 0];
-        let mut chunk = [0u8; 8192];
-        let mut truncated = false;
-        loop {
-            match stderr_pipe.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let remaining = MAX_STDERR_BYTES.saturating_sub(buf.len());
-                    if remaining >= n {
-                        buf.extend_from_slice(&chunk[..n]);
-                    } else {
-                        if remaining > 0 {
-                            buf.extend_from_slice(&chunk[..remaining]);
-                        }
-                        truncated = true;
-                    }
-                }
-                Err(_) => break,
+    let mut poll = Duration::from_millis(1);
+    let waited: std::result::Result<_, TurnFailure> = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(err) => {
+                break Err((
+                    BatonError::Io,
+                    format!("could not reap child process: {err}"),
+                ));
             }
         }
-        let mut s = String::from_utf8_lossy(&buf).into_owned();
-        if truncated {
-            s.push_str("\n[truncated at 1 MiB]");
+        if let Err(failure) = stdin_write_failure(&written) {
+            break Err(failure);
         }
-        let _ = stderr_tx.send(s);
-    });
-
-    // Collect stderr best-effort. The child is reaped before this runs on the
-    // success path, so the pipe is at EOF; the timeout is a safety net against
-    // a leaked descriptor from a descendant process.
-    let collect_stderr = || {
-        stderr_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_default()
+        let mut tick = poll;
+        if let Some(timeout) = read_timeout {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break Err((
+                    BatonError::Transport,
+                    format!("child process exceeded the {timeout:?} read timeout"),
+                ));
+            }
+            tick = tick.min(remaining);
+        }
+        poll = (poll * 2).min(MAX_EXIT_POLL);
+        if stdout.at_eof() {
+            thread::sleep(tick);
+        } else {
+            // EOF usually means the child is exiting, so it cuts the wait short.
+            if let Err(err) = stdout.wait_eof(tick) {
+                break Err(stdout_read_failure(err));
+            }
+            if stdout.at_eof() {
+                poll = Duration::from_millis(1);
+            }
+        }
     };
-
-    // An I/O error means the child may still be running (for example, it can
-    // close stdin before the payload is written). Always reap it before
-    // returning, and retain any diagnostic it emitted on stderr.
-    let kill_and_reap = |child: &mut std::process::Child| {
+    if waited.is_err() {
         let _ = child.kill();
         let _ = child.wait();
-    };
-    let stderr_detail = |stderr: &str| {
-        if stderr.trim().is_empty() {
-            String::new()
-        } else {
-            format!(": {}", stderr.trim())
-        }
-    };
-
-    // Write the payload, then drop stdin so the child sees EOF.
-    let write_result = {
-        let mut stdin = child.stdin.take().expect("child stdin is piped");
-        stdin.write_all(payload)
-    };
-    if let Err(err) = write_result {
-        kill_and_reap(&mut child);
-        let stderr = collect_stderr();
-        return Err(BatonError::Io(format!(
-            "could not write to child stdin: {err}{}",
-            stderr_detail(&stderr)
-        )));
     }
 
-    // Await the child's final stdout. `read_timeout` bounds the wait and a
-    // breach kills the child; `None` is the explicit no-deadline mode — the
-    // wait ends only when the child closes stdout, and termination comes from
-    // the caller's own stop/teardown of the parent process tree.
-    enum WaitOutcome {
-        Done(std::io::Result<Vec<u8>>),
-        TimedOut(Duration),
-        Disconnected,
-    }
-    let outcome = match read_timeout {
-        Some(timeout) => match stdout_rx.recv_timeout(timeout) {
-            Ok(result) => WaitOutcome::Done(result),
-            Err(mpsc::RecvTimeoutError::Timeout) => WaitOutcome::TimedOut(timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => WaitOutcome::Disconnected,
-        },
-        None => match stdout_rx.recv() {
-            Ok(result) => WaitOutcome::Done(result),
-            Err(_) => WaitOutcome::Disconnected,
-        },
+    // Take both even on failure, so neither reader keeps buffering.
+    let (stdout, stdout_read) = stdout.take();
+    // Stderr is only a diagnostic, so failing to read it does not fail a turn.
+    let (stderr, _) = stderr.take();
+    let stderr_marker = if stderr.truncated {
+        "\n[truncated at 1 MiB]"
+    } else {
+        ""
+    };
+    let stderr = stderr.into_text() + stderr_marker;
+
+    let outcome: std::result::Result<(), TurnFailure> = match waited {
+        Ok(status) if status.success() => stdout_read
+            .map_err(stdout_read_failure)
+            .and_then(|()| stdin_write_failure(&written)),
+        Ok(status) => Err((
+            BatonError::Transport,
+            format!("child process exited with {status}"),
+        )),
+        Err(failure) => Err(failure),
     };
     match outcome {
-        WaitOutcome::Done(read_result) => {
-            let stdout = match read_result {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(err) => {
-                    kill_and_reap(&mut child);
-                    let stderr = collect_stderr();
-                    return Err(BatonError::Io(format!(
-                        "could not read child stdout: {err}{}",
-                        stderr_detail(&stderr)
-                    )));
-                }
-            };
-            let status = child
-                .wait()
-                .map_err(|err| BatonError::Io(format!("could not reap child process: {err}")))?;
-            if !status.success() {
-                let stderr = collect_stderr();
-                return Err(BatonError::Transport(format!(
-                    "child process exited with {status}{}",
-                    stderr_detail(&stderr)
-                )));
-            }
-            Ok((stdout, collect_stderr()))
-        }
-        WaitOutcome::TimedOut(timeout) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let stderr = collect_stderr();
-            Err(BatonError::Transport(format!(
-                "child process exceeded the {timeout:?} read timeout{}",
-                stderr_detail(&stderr)
-            )))
-        }
-        WaitOutcome::Disconnected => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let stderr = collect_stderr();
-            Err(BatonError::Transport(format!(
-                "child process stdout reader terminated unexpectedly{}",
-                stderr_detail(&stderr)
-            )))
-        }
+        Ok(()) if stdout.truncated => Ok((
+            format!("{STDOUT_TRUNCATION_MARKER}{}", stdout.into_text()),
+            stderr,
+        )),
+        Ok(()) => Ok((stdout.into_text(), stderr)),
+        Err((kind, message)) if stderr.trim().is_empty() => Err(kind(message)),
+        Err((kind, message)) => Err(kind(format!("{message}: {}", stderr.trim()))),
     }
 }
 
@@ -1653,8 +1606,7 @@ mod tests {
     //
     // These drive the impl against `sh -c` stub programs — no live provider,
     // no `baton` binary — so each delivered-response / machinery-failure path
-    // is exercised deterministically. `cat >/dev/null` in each stub consumes
-    // the request from stdin so the child never dies on a broken pipe.
+    // is exercised deterministically.
 
     /// Builds a subprocess participant that runs `script` under `sh -c`, passing
     /// `STUB_OUT` through as an env override the script can echo.
@@ -1824,9 +1776,8 @@ mod tests {
     // -- ExternalAgentParticipant -----------------------------------------
     //
     // These drive the impl against `sh -c` stub programs in a tempdir cwd — no
-    // real agent, no network, no API key. Each stub `cat`s its stdin (the
-    // request body) so it never dies on a broken pipe, then acts in cwd and/or
-    // prints its free-text "final result". This proves the machinery: stdin
+    // real agent, no network, no API key. Each stub acts in cwd and/or prints
+    // its free-text "final result". This proves the machinery: stdin
     // delivery, the cwd side effect, the free-text→envelope wrap, the two-round
     // continuity substrate (shared cwd), and every synthesized-error path. The
     // real cross-context proof (an agent reconstructing from a git branch + the
@@ -2423,6 +2374,272 @@ mod tests {
         );
     }
 
+    // -- end of turn: process exit, not pipe EOF (#426) --------------------
+
+    /// A request body larger than any platform's pipe buffer, so writing it
+    /// blocks until the agent reads it or goes away.
+    fn oversized_request() -> MessageEnvelope {
+        request_with_body("m-req-1", &"x".repeat(300 * 1024))
+    }
+
+    /// Time since the agent wrote `marker`. Timing from inside the agent leaves
+    /// out the wait for the test-only fork lock before it is spawned.
+    fn elapsed_since(marker: &std::path::Path) -> Duration {
+        std::fs::metadata(marker)
+            .and_then(|metadata| metadata.modified())
+            .expect("agent wrote its marker")
+            .elapsed()
+            .expect("marker is in the past")
+    }
+
+    /// Asserts a turn whose agent left a pipe-holding background process
+    /// delivered `the answer` promptly.
+    fn assert_answered_despite_held_pipe(response: &MessageEnvelope, elapsed: Duration) {
+        assert_eq!(response.kind, MessageKind::Response, "{}", response.body);
+        assert_eq!(response.body.trim(), "the answer");
+        assert!(elapsed < Duration::from_secs(3), "too slow: {elapsed:?}");
+    }
+
+    /// The turn ends when the agent exits, even though a background process
+    /// it started still holds stdout and stderr, with and without a deadline.
+    /// That process is left running.
+    #[cfg(unix)]
+    #[test]
+    fn external_agent_exit_ends_turn_while_background_process_holds_pipes() {
+        for read_timeout in [None, Some(Duration::from_secs(3))] {
+            let dir = TempDir::new("ext-held-pipe");
+            let participant = ExternalAgentParticipant::new(
+                "sh",
+                ["-c", "sleep 30 & echo $! > bg.pid; echo 'the answer'"],
+                std::iter::empty::<(String, String)>(),
+                &dir.path,
+                OutputAdapter::Raw,
+                read_timeout,
+            );
+
+            let response = participant.respond(&request_with_body("m-req-1", "go"));
+            // Written just before the agent exits.
+            let pid_file = dir.path.join("bg.pid");
+            let elapsed = elapsed_since(&pid_file);
+
+            let pid: i32 = std::fs::read_to_string(pid_file)
+                .expect("background pid")
+                .trim()
+                .parse()
+                .expect("numeric pid");
+            // SAFETY: signals only the `sleep` this test just started.
+            let was_alive = unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
+            assert_answered_despite_held_pipe(&response, elapsed);
+            assert!(was_alive, "the background process must be left running");
+        }
+    }
+
+    /// What a background process writes after the agent exited is not part of
+    /// the reply, and the process does not find its pipe closed: it would die
+    /// of SIGPIPE before creating `wrote`.
+    #[test]
+    fn external_agent_reply_excludes_output_written_after_exit() {
+        let dir = TempDir::new("ext-late-output");
+        let participant = external_agent(
+            "(sleep 0.5; printf late; echo late >&2; echo > wrote) & printf answer",
+            &dir.path,
+            Duration::from_secs(10),
+        );
+
+        let response = participant.respond(&request_with_body("m-req-1", "go"));
+
+        assert_eq!(response.kind, MessageKind::Response, "{}", response.body);
+        assert_eq!(response.body, "answer");
+        let wrote = dir.path.join("wrote");
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while !wrote.exists() && Instant::now() < give_up {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(wrote.exists(), "the late writer must not be disturbed");
+    }
+
+    /// Only a broken pipe is forgiven; any other stdin write error fails the
+    /// turn.
+    #[test]
+    fn stdin_write_failure_forgives_only_a_broken_pipe() {
+        let check = |result: std::io::Result<()>| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(result).expect("receiver is alive");
+            stdin_write_failure(&rx)
+        };
+
+        assert!(check(Ok(())).is_ok());
+        assert!(check(Err(std::io::ErrorKind::BrokenPipe.into())).is_ok());
+
+        let (kind, message) = check(Err(std::io::Error::other("disk on fire"))).unwrap_err();
+        assert!(matches!(kind(String::new()), BatonError::Io(_)));
+        assert_eq!(message, "could not write to child stdin: disk on fire");
+    }
+
+    /// Windows counterpart, through the `cmd` launch path. The background
+    /// process writes `survived.txt` only once the test creates `release.txt`
+    /// after the turn, which proves it outlived the turn.
+    #[cfg(windows)]
+    #[test]
+    fn external_agent_cmd_shim_exit_ends_turn_while_background_process_holds_pipes() {
+        for read_timeout in [None, Some(Duration::from_secs(3))] {
+            let dir = TempDir::new("ext-cmd-held-pipe");
+            std::fs::write(
+                dir.path.join("holder.cmd"),
+                "@echo off\r\n\
+                 for /l %%i in (1,1,30) do (\r\n\
+                 if exist release.txt (\r\n\
+                 echo alive> survived.txt\r\n\
+                 exit\r\n\
+                 )\r\n\
+                 ping -n 2 127.0.0.1 >nul\r\n\
+                 )\r\n",
+            )
+            .expect("write holder");
+            let shim = dir.path.join("baton-test-agent.cmd");
+            std::fs::write(
+                &shim,
+                "@echo off\r\n\
+                 start \"\" /b cmd /d /c holder.cmd\r\n\
+                 echo the answer\r\n\
+                 echo exiting> exiting.txt\r\n",
+            )
+            .expect("write cmd shim");
+            let participant = ExternalAgentParticipant::new(
+                &shim,
+                std::iter::empty::<String>(),
+                std::iter::empty::<(String, String)>(),
+                &dir.path,
+                OutputAdapter::Raw,
+                read_timeout,
+            );
+
+            let response = participant.respond(&request_with_body("m-req-1", "go"));
+            let elapsed = elapsed_since(&dir.path.join("exiting.txt"));
+
+            std::fs::write(dir.path.join("release.txt"), "").expect("release holder");
+            let survived = dir.path.join("survived.txt");
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while !survived.exists() && Instant::now() < give_up {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_answered_despite_held_pipe(&response, elapsed);
+            assert!(
+                survived.exists(),
+                "the background process must be left running"
+            );
+        }
+    }
+
+    /// The deadline covers the stdin write: an agent that neither reads an
+    /// oversized body nor exits times out on schedule. `; :` keeps the shell
+    /// from exec'ing `sleep`, so killing the shell leaves a grandchild holding
+    /// every pipe.
+    #[test]
+    fn external_agent_deadline_covers_a_blocked_stdin_write() {
+        let dir = TempDir::new("ext-unread-timeout");
+        let participant = external_agent(
+            "echo > started; sleep 30; :",
+            &dir.path,
+            Duration::from_millis(1500),
+        );
+
+        let response = participant.respond(&oversized_request());
+        let elapsed = elapsed_since(&dir.path.join("started"));
+
+        assert_synthesized_error(&response);
+        assert!(
+            response.body.contains("read timeout"),
+            "body names the timeout: {}",
+            response.body
+        );
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "too slow: {elapsed:?}"
+        );
+    }
+
+    /// An agent may ignore its stdin: the resulting broken pipe is not an
+    /// error, and the exit status alone decides the turn.
+    #[test]
+    fn external_agent_exit_status_decides_when_stdin_is_unread() {
+        let dir = TempDir::new("ext-unread-exit");
+        let timeout = Duration::from_secs(10);
+
+        let ok =
+            external_agent("echo 'the answer'", &dir.path, timeout).respond(&oversized_request());
+        assert_eq!(ok.kind, MessageKind::Response, "{}", ok.body);
+        assert_eq!(ok.body.trim(), "the answer");
+
+        let failed = external_agent(
+            "echo 'the answer'; echo boom >&2; exit 1",
+            &dir.path,
+            timeout,
+        )
+        .respond(&oversized_request());
+        assert_synthesized_error(&failed);
+        assert!(
+            failed.body.contains("child process exited with") && failed.body.contains("boom"),
+            "body carries the exit status and stderr: {}",
+            failed.body
+        );
+    }
+
+    /// Windows counterpart, through a native `.cmd` shim.
+    #[cfg(windows)]
+    #[test]
+    fn external_agent_cmd_shim_exit_status_decides_when_stdin_is_unread() {
+        let dir = TempDir::new("ext-cmd-unread-exit");
+        let run = |name: &str, script: &str| {
+            let shim = dir.path.join(name);
+            std::fs::write(&shim, script).expect("write cmd shim");
+            ExternalAgentParticipant::new(
+                &shim,
+                std::iter::empty::<String>(),
+                std::iter::empty::<(String, String)>(),
+                &dir.path,
+                OutputAdapter::Raw,
+                Some(Duration::from_secs(10)),
+            )
+            .respond(&oversized_request())
+        };
+
+        let ok = run("ok.cmd", "@echo off\r\necho the answer\r\n");
+        assert_eq!(ok.kind, MessageKind::Response, "{}", ok.body);
+        assert_eq!(ok.body.trim(), "the answer");
+
+        let failed = run(
+            "failed.cmd",
+            "@echo off\r\necho the answer\r\necho boom 1>&2\r\nexit /b 1\r\n",
+        );
+        assert_synthesized_error(&failed);
+        assert!(
+            failed.body.contains("child process exited with") && failed.body.contains("boom"),
+            "body carries the exit status and stderr: {}",
+            failed.body
+        );
+    }
+
+    /// Everything the agent wrote before exiting is delivered: numbered lines
+    /// expose a dropped, repeated or reordered chunk.
+    #[test]
+    fn external_agent_delivers_a_large_reply_byte_for_byte() {
+        let dir = TempDir::new("ext-large-reply");
+        let expected: String = (1..=170_000).map(|n| format!("{n}\n")).collect();
+        assert!(expected.len() > 1024 * 1024);
+
+        let response = external_agent("seq 1 170000", &dir.path, Duration::from_secs(30))
+            .respond(&request_with_body("m-req-1", "go"));
+
+        assert_eq!(response.kind, MessageKind::Response, "{}", response.body);
+        assert!(
+            response.body == expected,
+            "got {} bytes, expected {}",
+            response.body.len(),
+            expected.len()
+        );
+    }
+
     // -- stderr capture ----------------------------------------------------
 
     /// A successful turn that writes to stderr has that output returned from
@@ -2475,7 +2692,7 @@ mod tests {
             Path::new("sh"),
             &[
                 "-c".to_string(),
-                "cat >/dev/null; echo TIMEOUT-DIAG >&2; sleep 1 2>/dev/null &".to_string(),
+                "cat >/dev/null; echo TIMEOUT-DIAG >&2; sleep 30".to_string(),
             ],
             &[],
             &[],
