@@ -2647,6 +2647,309 @@ sleep 30"#,
     assert_eq!(count_dir(&inbox.join("done")), 3);
 }
 
+/// A resident `serve` whose output goes to files, killed on drop so a failed
+/// assertion cannot leave a daemon behind.
+#[cfg(unix)]
+struct RetryServe {
+    root: TempMailbox,
+    child: Child,
+}
+
+#[cfg(unix)]
+impl RetryServe {
+    /// Seeds `ids` in delivery order, lets `prepare` damage the mailbox root,
+    /// then starts serve with a stub that appends to `runs` and replies with
+    /// its run number. `agent_step` runs inside the stub with `$1` = the root.
+    fn start(tag: &str, ids: &[&str], agent_step: &str, prepare: impl FnOnce(&Path)) -> Self {
+        let root = TempMailbox::new(tag);
+        let mut serve = retry_serve_command(&root.path, ids, agent_step, prepare);
+        serve
+            .args(["--poll-ms", "10"])
+            .stdout(std::fs::File::create(root.path.join("stdout")).expect("stdout capture"))
+            .stderr(std::fs::File::create(root.path.join("stderr")).expect("stderr capture"));
+        let child = serve.spawn().expect("spawn serve");
+        Self { root, child }
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.root.path.join(relative)
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(self.path("stderr")).expect("read serve stderr")
+    }
+
+    fn runs(&self) -> usize {
+        std::fs::read_to_string(self.path("runs")).map_or(0, |runs| runs.lines().count())
+    }
+
+    fn wait_for(&mut self, what: &str, mut ready: impl FnMut(&Self) -> bool) {
+        let deadline = integration_test_deadline();
+        while !ready(self) {
+            let status = self.child.try_wait().expect("poll serve");
+            assert!(
+                status.is_none() && std::time::Instant::now() < deadline,
+                "waiting for {what}: status={status:?}; stderr: {}",
+                self.stderr()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn stop(&mut self) {
+        let stop = Command::new(env!("CARGO_BIN_EXE_baton"))
+            .args(["serve", "--stop", "--inbox"])
+            .arg(self.path("inbox"))
+            .env_clear()
+            .output()
+            .expect("stop serve");
+        assert!(stop.status.success(), "serve --stop succeeds");
+        let status = wait_child_bounded(&mut self.child, "stop", Duration::from_secs(2), None);
+        assert!(status.success(), "serve exits 0; stderr: {}", self.stderr());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RetryServe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn retry_serve_command(
+    root: &Path,
+    ids: &[&str],
+    agent_step: &str,
+    prepare: impl FnOnce(&Path),
+) -> Command {
+    use baton::message::{MessageEnvelope, MessageKind};
+
+    let stub = root.join("agent-stub");
+    write_stub(
+        &stub,
+        &format!(
+            "cat > /dev/null\necho run >> \"$1/runs\"\n{agent_step}\nprintf 'reply %s' $(wc -l < \"$1/runs\")"
+        ),
+    );
+    for (index, id) in ids.iter().enumerate() {
+        let request = MessageEnvelope::new(
+            *id,
+            "retry-conv",
+            "boss",
+            "worker",
+            MessageKind::Request,
+            "body",
+            1_700_000_000_000,
+        );
+        baton::mailbox::deliver_to(root.join("inbox"), &request).expect("seed request");
+        // Distinct mtimes make the claim order match the seed order.
+        let mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + index as u64);
+        std::fs::File::open(root.join(format!("inbox/pending/{id}.json")))
+            .and_then(|file| file.set_modified(mtime))
+            .expect("order request");
+    }
+    prepare(root);
+
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_baton"));
+    serve
+        .arg("serve")
+        .arg("--inbox")
+        .arg(root.join("inbox"))
+        .arg("--outbox")
+        .arg(root.join("outbox"))
+        .arg("--agent-cmd")
+        .arg(&stub)
+        .arg("--agent-arg")
+        .arg(root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    serve
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// A regular file at the outbox path makes every reply write fail, on any
+/// platform and even as root; removing it is the recovery.
+#[cfg(unix)]
+fn block_outbox(root: &Path) {
+    std::fs::write(root.join("outbox"), "").expect("block outbox");
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_answers_an_unreadable_envelope_once_it_becomes_readable() {
+    let mut serve = RetryServe::start("retry-unreadable", &["m-blocked", "m-ok"], "", |root| {
+        set_mode(&root.join("inbox/pending/m-blocked.json"), 0o000);
+    });
+    let blocked = serve.path("inbox/pending/m-blocked.json");
+    assert!(
+        std::fs::read(&blocked).is_err(),
+        "chmod 000 does not bind root; run this test as an ordinary user"
+    );
+
+    serve.wait_for("the readable reply", |s| {
+        s.path("outbox/m-ok.json").exists()
+    });
+    // Many 10 ms polls meet the unreadable file.
+    thread::sleep(Duration::from_millis(300));
+    assert!(blocked.exists(), "unreadable envelope stays in pending");
+    assert!(!serve.path("outbox/m-blocked.json").exists());
+
+    set_mode(&blocked, 0o644);
+    serve.wait_for("the recovered completion", |s| {
+        s.path("inbox/done/m-blocked.json").exists()
+    });
+    serve.stop();
+
+    assert_eq!(read_outbox_by_in_reply_to(&serve.path("outbox")).len(), 2);
+    assert_eq!(serve.runs(), 2, "each message is answered once");
+    let stderr = serve.stderr();
+    assert_eq!(
+        stderr.matches("leaving unreadable mailbox message").count(),
+        1,
+        "one warning per file: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_retries_reply_delivery_without_rerunning_the_agent() {
+    let mut serve = RetryServe::start("retry-deliver", &["m-1"], "", block_outbox);
+    serve.wait_for("the failed delivery", |s| {
+        s.stderr().contains("mailbox reply delivery failed")
+    });
+    thread::sleep(Duration::from_secs(2));
+
+    // `wait_for` also asserts the original child is still the one running.
+    std::fs::remove_file(serve.path("outbox")).expect("unblock outbox");
+    let recovered = std::time::Instant::now();
+    serve.wait_for("the original reply", |s| {
+        s.path("inbox/done/m-1.json").exists()
+    });
+    assert!(recovered.elapsed() < Duration::from_secs(5));
+    serve.stop();
+
+    let replies = read_outbox_by_in_reply_to(&serve.path("outbox"));
+    assert_eq!(replies["m-1"]["body"], "reply 1");
+    assert_eq!(serve.runs(), 1);
+    assert_eq!(count_dir(&serve.path("outbox")), 1, "no temp files left");
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_retries_completion_without_delivering_again() {
+    // The stub blocks `done/` after the claim, so the dedup check has passed.
+    let mut serve = RetryServe::start(
+        "retry-complete",
+        &["m-1"],
+        "mkdir \"$1/inbox/done/m-1.json\"",
+        |_| {},
+    );
+    serve.wait_for("the failed completion", |s| {
+        s.stderr().contains("mailbox completion failed")
+    });
+    std::fs::remove_file(serve.path("outbox/m-1.json")).expect("consume the delivered reply");
+
+    std::fs::remove_dir(serve.path("inbox/done/m-1.json")).expect("unblock done");
+    serve.wait_for("the completion", |s| {
+        s.path("inbox/done/m-1.json").is_file()
+    });
+    serve.stop();
+
+    assert_eq!(count_dir(&serve.path("outbox")), 0, "not delivered twice");
+    assert_eq!(serve.runs(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_exits_non_zero_when_the_inbox_is_gone() {
+    let mut serve = RetryServe::start("retry-inbox-gone", &[], "", |_| {});
+    serve.wait_for("readiness", |s| {
+        std::fs::read_to_string(s.path("stdout")).is_ok_and(|out| out.contains("ready"))
+    });
+    std::fs::rename(serve.path("inbox"), serve.path("inbox-moved")).expect("remove inbox");
+
+    let status = wait_child_bounded(&mut serve.child, "exit", Duration::from_secs(5), None);
+    assert!(!status.success());
+    let stderr = serve.stderr();
+    assert!(
+        stderr.contains("could not read mailbox directory"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_continues_when_only_the_claimed_file_is_gone() {
+    let mut serve = RetryServe::start(
+        "retry-claim-gone",
+        &["m-lost", "m-next"],
+        "rm -f \"$1/inbox/claimed/m-lost.json\"",
+        |_| {},
+    );
+    serve.wait_for("the next completion", |s| {
+        s.path("inbox/done/m-next.json").exists()
+    });
+    serve.stop();
+
+    let stderr = serve.stderr();
+    assert_eq!(
+        stderr.matches("disappeared before completion").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(serve.runs(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_stop_during_backoff_leaves_the_message_claimed() {
+    let mut serve = RetryServe::start("retry-stop", &["m-1"], "", block_outbox);
+    serve.wait_for("the failed delivery", |s| {
+        s.stderr().contains("mailbox reply delivery failed")
+    });
+    // `stop` asserts exit 0 within 2 s.
+    serve.stop();
+
+    assert!(serve.path("inbox/claimed/m-1.json").exists());
+    assert_eq!(count_dir(&serve.path("inbox/done")), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_once_skips_unreadable_and_fails_on_other_mailbox_errors() {
+    let root = TempMailbox::new("retry-once-unreadable");
+    let out = retry_serve_command(&root.path, &["m-blocked", "m-ok"], "", |root| {
+        set_mode(&root.join("inbox/pending/m-blocked.json"), 0o000);
+    })
+    .arg("--once")
+    .output()
+    .expect("run serve --once");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("leaving unreadable mailbox message"),
+        "{stderr}"
+    );
+    assert!(root.path.join("inbox/pending/m-blocked.json").exists());
+    assert!(root.path.join("outbox/m-ok.json").exists());
+
+    let root = TempMailbox::new("retry-once-outbox");
+    let out = retry_serve_command(&root.path, &["m-1"], "", block_outbox)
+        .arg("--once")
+        .output()
+        .expect("run serve --once");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(!stderr.contains("retrying"), "{stderr}");
+    assert!(root.path.join("inbox/claimed/m-1.json").exists());
+}
+
 /// `--agent-batch-max 1 --agent-input batch-json` still wraps its single
 /// claimed member as a one-element batch, not a bare envelope and not the
 /// raw body — `batch-json`'s shape is independent of how many members fill

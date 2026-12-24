@@ -853,6 +853,7 @@ pub fn run() -> Result<()> {
                     role.as_deref(),
                     batch_max,
                     &mut outcome,
+                    once,
                 )? {
                     // Cooperative stop observed between messages ⇒ exit 0.
                     Drain::Stopped => break,
@@ -1447,6 +1448,12 @@ enum Drain {
 /// The minimum wall-clock gap between two retention prune passes.
 const RETENTION_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Backoff before the first retry of a failed mailbox operation, its cap, and
+/// how often the wait looks for a stop sentinel.
+const MAILBOX_RETRY_INITIAL: Duration = Duration::from_millis(100);
+const MAILBOX_RETRY_MAX: Duration = Duration::from_secs(30);
+const MAILBOX_RETRY_STOP_POLL: Duration = Duration::from_millis(100);
+
 /// Runs one retention prune pass over the daemon's `done/` ledger and outbox,
 /// gated by `last` to at most one pass per [`RETENTION_PRUNE_INTERVAL`] — the
 /// first call always prunes, so a `--once` daemon runs its pass too. One stderr
@@ -1480,7 +1487,13 @@ fn retention_pass(inbox: &Path, outbox: &Path, window: Duration, last: &mut Opti
 /// iteration, before a new batch starts forming), so an in-flight
 /// `respond_batch()` is never interrupted mid-call: a stop dropped while a
 /// batch is being answered is seen only after every member of that batch
-/// completes to `done`, then the pass returns [`Drain::Stopped`].
+/// completes to `done`, then the pass returns [`Drain::Stopped`]. The one
+/// exception is a stop during a mailbox retry's backoff: the members not yet
+/// completed stay in `claimed/` for the next start.
+///
+/// Each mailbox step is retried on its own ([`retry_mailbox_op`]), so a failed
+/// reply write or completion never reruns the participant, the event/session
+/// records, or an already delivered reply. `once` turns retrying off.
 ///
 /// Each pass claims one **batch**: the first `claim_next()`, then up to
 /// `agent_batch_max - 1` more non-blocking claims — stopping as soon as
@@ -1514,20 +1527,29 @@ fn drain_mailbox(
     role: Option<&str>,
     agent_batch_max: usize,
     outcome: &mut crate::outcome::ServeOutcomeSummary,
+    once: bool,
 ) -> Result<Drain> {
     let mut processed = 0;
     loop {
-        if mailbox.poll_stop()? {
-            return Ok(Drain::Stopped);
+        match retry_mailbox_op(mailbox, once, "stop check", || mailbox.poll_stop())? {
+            Some(false) => {}
+            Some(true) | None => return Ok(Drain::Stopped),
         }
-        let Some(first) = mailbox.claim_next()? else {
+        let Some(claim) = retry_mailbox_op(mailbox, once, "claim", || mailbox.claim_next())? else {
+            return Ok(Drain::Stopped);
+        };
+        let Some(first) = claim else {
             return Ok(Drain::Drained(processed));
         };
         let mut batch = vec![first];
         while batch.len() < agent_batch_max.max(1) {
-            match mailbox.claim_next()? {
-                Some(claimed) => batch.push(claimed),
-                None => break,
+            match mailbox.claim_next() {
+                Ok(Some(claimed)) => batch.push(claimed),
+                Ok(None) => break,
+                Err(err) if once => return Err(err),
+                // Answer what is already claimed; the next pass's first claim
+                // meets a lasting error again and retries it.
+                Err(_) => break,
             }
         }
 
@@ -1586,7 +1608,9 @@ fn drain_mailbox(
                     claimed.key,
                     claimed.request.kind.as_wire_str()
                 );
-                mailbox.complete(claimed)?;
+                if !complete_claim(mailbox, once, &claimed.key)? {
+                    return Ok(Drain::Stopped);
+                }
                 processed += 1;
                 continue;
             }
@@ -1599,12 +1623,91 @@ fn drain_mailbox(
                 role,
                 sink,
             ) {
-                mailbox.deliver_response(outbox, &claimed.key, &response)?;
+                let delivered = retry_mailbox_op(mailbox, once, "reply delivery", || {
+                    mailbox.deliver_response(outbox, &claimed.key, &response)
+                })?;
+                if delivered.is_none() {
+                    return Ok(Drain::Stopped);
+                }
             }
-            mailbox.complete(claimed)?;
+            if !complete_claim(mailbox, once, &claimed.key)? {
+                return Ok(Drain::Stopped);
+            }
             processed += 1;
         }
     }
+}
+
+/// Runs one mailbox operation, retrying a failure with exponential backoff
+/// ([`MAILBOX_RETRY_INITIAL`] doubling to [`MAILBOX_RETRY_MAX`]) so a transient
+/// I/O error does not end the daemon. `op` must be a single step: only it is
+/// repeated. Returns `None` when a cooperative stop arrived during backoff.
+///
+/// The error is returned instead under `once`, or when the mailbox itself is
+/// gone and no retry could succeed. Only the first failure is logged, plus the
+/// recovery, so a long outage does not flood stderr.
+fn retry_mailbox_op<T>(
+    mailbox: &Mailbox,
+    once: bool,
+    what: &str,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<Option<T>> {
+    let mut delay = MAILBOX_RETRY_INITIAL;
+    let mut failures = 0u32;
+    loop {
+        let err = match op() {
+            Ok(value) => {
+                if failures > 0 {
+                    eprintln!("serve: mailbox {what} recovered after {failures} failed attempt(s)");
+                }
+                return Ok(Some(value));
+            }
+            Err(err) => err,
+        };
+        if once || mailbox.is_gone() {
+            return Err(err);
+        }
+        if failures == 0 {
+            eprintln!("warning: mailbox {what} failed, retrying with backoff: {err}");
+        }
+        failures = failures.saturating_add(1);
+        if stopped_within(mailbox, delay) {
+            return Ok(None);
+        }
+        delay = (delay * 2).min(MAILBOX_RETRY_MAX);
+    }
+}
+
+/// Waits out `delay`, returning `true` early if a cooperative stop arrives. A
+/// stop check that itself fails counts as "no stop yet" and is repeated.
+fn stopped_within(mailbox: &Mailbox, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if matches!(mailbox.poll_stop(), Ok(true)) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(MAILBOX_RETRY_STOP_POLL));
+    }
+}
+
+/// Moves an answered claim to `done/` under [`retry_mailbox_op`], returning
+/// `false` when a stop arrived during backoff. A resident daemon whose claimed
+/// file alone has vanished warns and carries on: nothing is left to complete.
+fn complete_claim(mailbox: &Mailbox, once: bool, key: &str) -> Result<bool> {
+    let completed = retry_mailbox_op(mailbox, once, "completion", || {
+        match mailbox.complete_key(key) {
+            Err(err) if !once && mailbox.claim_lost(key) => {
+                eprintln!("warning: claimed message {key:?} disappeared before completion: {err}");
+                Ok(())
+            }
+            result => result,
+        }
+    })?;
+    Ok(completed.is_some())
 }
 
 /// Resolves `request.reply_to` through `registry` and, when every routing
@@ -8438,6 +8541,7 @@ mod tests {
             None,
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
         assert!(matches!(drained, Drain::Drained(1)), "one request drained");
@@ -8465,6 +8569,7 @@ mod tests {
             None,
             1,
             &mut outcome,
+            true,
         )
         .expect("second drain");
         assert!(
@@ -8503,6 +8608,7 @@ mod tests {
             None,
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
         assert!(matches!(drained, Drain::Stopped), "sentinel ⇒ Stopped");
@@ -8611,6 +8717,7 @@ mod tests {
             None,
             3,
             &mut outcome,
+            true,
         )
         .expect("drain");
 
@@ -8667,6 +8774,7 @@ mod tests {
             None,
             5,
             &mut outcome,
+            true,
         )
         .expect("drain");
 
@@ -8716,6 +8824,7 @@ mod tests {
             None,
             2,
             &mut outcome,
+            true,
         )
         .expect("drain");
 
@@ -8763,6 +8872,7 @@ mod tests {
             None,
             2,
             &mut outcome,
+            true,
         )
         .expect("drain");
 
@@ -8819,6 +8929,7 @@ mod tests {
             None,
             2,
             &mut outcome,
+            true,
         )
         .expect("drain");
 
@@ -8860,6 +8971,7 @@ mod tests {
             None,
             1,
             &mut outcome,
+            true,
         )
         .expect("second drain");
         assert_eq!(outcome.error_streak, 2);
@@ -8882,6 +8994,7 @@ mod tests {
             None,
             1,
             &mut outcome,
+            true,
         )
         .expect("third drain");
         assert_eq!(outcome.error_streak, 0);
@@ -8922,6 +9035,7 @@ mod tests {
             None,
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
         assert_eq!(json_files(&outbox).len(), 1);
@@ -8944,6 +9058,7 @@ mod tests {
             None,
             1,
             &mut outcome,
+            true,
         )
         .expect("re-drain");
         assert_eq!(
@@ -9016,6 +9131,7 @@ mod tests {
             Some("alice"),
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
         assert!(matches!(drained, Drain::Drained(1)));
@@ -9072,6 +9188,7 @@ mod tests {
             Some("alice"),
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
         assert!(json_files(&outbox).is_empty());
@@ -9113,6 +9230,7 @@ mod tests {
                 Some("alice"),
                 1,
                 &mut outcome,
+                true,
             )
             .expect("drain");
             assert_eq!(json_files(&outbox), vec!["m-req-1.json".to_string()]);
@@ -9140,6 +9258,7 @@ mod tests {
                 Some("alice"),
                 1,
                 &mut outcome,
+                true,
             )
             .expect("drain");
             assert_eq!(json_files(&outbox), vec!["m-req-1.json".to_string()]);
@@ -9168,6 +9287,7 @@ mod tests {
                 Some("alice"),
                 1,
                 &mut outcome,
+                true,
             )
             .expect("drain");
             assert_eq!(json_files(&outbox), vec!["m-req-1.json".to_string()]);
@@ -9195,6 +9315,7 @@ mod tests {
                 Some("alice"),
                 1,
                 &mut outcome,
+                true,
             )
             .expect("drain");
             assert_eq!(json_files(&outbox), vec!["m-req-1.json".to_string()]);
@@ -9232,6 +9353,7 @@ mod tests {
             None,
             1,
             &mut outcome,
+            true,
         )
         .expect("control drain");
         let golden = std::fs::read_to_string(control_outbox.join("m-req-1.json"))
@@ -9264,6 +9386,7 @@ mod tests {
             Some("alice"),
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
 
@@ -9307,6 +9430,7 @@ mod tests {
             Some("a/b"),
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
         assert_eq!(json_files(&outbox), vec!["m-req-1.json".to_string()]);
@@ -9343,6 +9467,7 @@ mod tests {
             Some("alice"),
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
         assert_eq!(json_files(&peer_inbox.join("pending")).len(), 1);
@@ -9364,6 +9489,7 @@ mod tests {
             Some("alice"),
             1,
             &mut outcome,
+            true,
         )
         .expect("re-drain");
         assert_eq!(
@@ -9405,6 +9531,7 @@ mod tests {
                 Some(role),
                 1,
                 &mut outcome,
+                true,
             )
             .expect("drain");
         }
@@ -9451,6 +9578,7 @@ mod tests {
             Some("alice"),
             1,
             &mut outcome,
+            true,
         )
         .expect("drain");
         assert!(matches!(drained, Drain::Drained(1)));
