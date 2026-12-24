@@ -88,8 +88,8 @@ impl ServiceGuard {
         command
     }
 
-    /// Everything known about `task_id` and this guard's service, for the
-    /// panic message of a wait that gave up.
+    /// What is known about `task_id`, for the panic message of a wait that
+    /// gave up. Dropping the guard then adds [`Self::describe_service`].
     fn describe_task(&self, task_id: &str) -> String {
         let mut report = String::new();
         let record_path = self.control.join("tasks").join(format!("{task_id}.json"));
@@ -110,7 +110,13 @@ impl ServiceGuard {
             }
             Err(err) => report.push_str(&format!("task record {record_path:?}: {err}\n")),
         }
-        report.push_str("tests on this service root:\n");
+        report
+    }
+
+    /// Who used this guard's service root, what is left in its control
+    /// directory, and what its supervisors wrote to stderr.
+    fn describe_service(&self) -> String {
+        let mut report = format!("tests on service root {}:\n", self.root.display());
         for (_, event) in ROOT_EVENTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -236,6 +242,9 @@ fn describe_job(name: Option<&str>) -> String {
 
 impl Drop for ServiceGuard {
     fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("{}", self.describe_service());
+        }
         note_root_event(&self.root, "teardown begins");
         let control = self.control.to_string_lossy().into_owned();
         let _ = baton(&["service", "teardown", "--control", &control, "--force"]);
