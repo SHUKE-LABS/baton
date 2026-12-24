@@ -9109,6 +9109,10 @@ fn service_task_survives_submitting_client_and_is_owned_by_run() {
         .to_string();
     assert!(!session_id.is_empty(), "service start prints a session id");
 
+    // The task runs until the test drops this file, so it cannot exit before
+    // the structural PPid check below, however slow the machine is.
+    let task_release = root.path.join("task-release");
+
     // The short-lived submitting client: `task start` waits for `Run` to
     // spawn and record the task, then exits — there is no lingering process
     // tree behind it to kill.
@@ -9125,10 +9129,10 @@ fn service_task_survives_submitting_client_and_is_owned_by_run() {
             "--arg",
             "-c",
             "--arg",
-            // Stays alive briefly so the structural PPid check below has a
-            // reliable window before the process exits and is reaped —
-            // `echo hello` alone completes fast enough to race that check.
-            "sleep 0.3; echo hello",
+            &format!(
+                "while [ ! -e '{}' ]; do sleep 0.05; done; echo hello",
+                task_release.display()
+            ),
             "--milestone-ms",
             "1",
             "--max-duration-ms",
@@ -9182,6 +9186,7 @@ fn service_task_survives_submitting_client_and_is_owned_by_run() {
         ppid, run_pid,
         "the task's parent is the live `service run`, not the exited submitter"
     );
+    std::fs::write(&task_release, b"").expect("release the task");
 
     // Functional proof: the still-running service delivers both the
     // milestone and terminal lifecycle events to the callback mailbox, with
