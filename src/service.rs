@@ -7320,10 +7320,14 @@ mod imp {
                 &session_record,
                 false,
                 |_, _| {},
-                |_, _| {
+                // Admits the racer, then performs the production grace wait:
+                // the ladder re-probes as soon as this returns, and a task
+                // that has been signalled but has not died yet is residue.
+                |record, grace_ms| {
                     write_task_record(&dir.path, &racer).expect("admit racing task");
                     mark_task_start_ack(&dir.path, request_id).expect("write acknowledgement");
                     request_task_cancel_sentinel(&dir.path, &racer.id).expect("write sentinel");
+                    wait_while_task_alive(record, grace_ms);
                 },
             )
             .expect("stop session");
@@ -8116,6 +8120,12 @@ mod imp {
                 stderr_path: String::new(),
             };
             write_session_record(&dir.path, &record).expect("write legacy session");
+            // `spawn` can return before the kernel publishes the new argv,
+            // and until then the legacy argv match is unresolved.
+            let deadline = Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+            while is_session_alive(&record) == Liveness::Unresolved && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+            }
             assert_eq!(is_session_alive(&record), Liveness::Live);
 
             let mut admission = AdmissionGuard::acquire(&dir.path).expect("admission lock");
@@ -8329,7 +8339,12 @@ mod imp {
             let _guard = serialize_forks_and_locks();
             let dir = TempDir::new("force-legacy-task");
             let (mut reaped, reaped_record) = spawn_legacy_sleep_task(&dir.path, "task-reaped");
-            assert_eq!(task_execution_liveness(&reaped_record), Liveness::Live);
+            // `spawn` can return before the kernel publishes the new argv,
+            // and until then the legacy argv match is unresolved.
+            assert_eq!(
+                task_execution_liveness_after_retry(&reaped_record, KILL_GRACE_MS),
+                Liveness::Live
+            );
 
             let mut admission = AdmissionGuard::acquire(&dir.path).expect("admission lock");
             let (residue, _) =
