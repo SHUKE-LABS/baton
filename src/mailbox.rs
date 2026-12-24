@@ -1023,6 +1023,7 @@ fn create_tmp_file(dir: &Path, tmp: &Path) -> Result<File> {
 mod tests {
     use super::*;
     use crate::message::MessageKind;
+    use crate::test_support::serialize_forks_and_locks;
 
     /// A unique temp directory that cleans itself up on drop, mirroring the
     /// idiom in `tests/integration_test.rs`.
@@ -1835,6 +1836,7 @@ mod tests {
     /// claim: the daemon that took it is gone. Distinctly from idle.
     #[test]
     fn status_free_lock_with_fresh_claim_is_crashed_stale() {
+        let _serial = serialize_forks_and_locks();
         let dir = TempDir::new("status-stale-fresh");
         let mailbox = Mailbox::open(&dir.path).expect("open");
         mailbox.deliver(&request("m-1")).expect("deliver");
@@ -1852,6 +1854,7 @@ mod tests {
     /// `overdue: true` (the age is past the threshold).
     #[test]
     fn status_crashed_stale_on_aged_claim() {
+        let _serial = serialize_forks_and_locks();
         let dir = TempDir::new("status-stale");
         let mailbox = Mailbox::open(&dir.path).expect("open");
         mailbox.deliver(&request("m-1")).expect("deliver");
@@ -1930,6 +1933,7 @@ mod tests {
     /// acquires the lock instead of refusing itself as a duplicate.
     #[test]
     fn open_outwaits_a_brief_probe_hold() {
+        let _serial = serialize_forks_and_locks();
         let dir = TempDir::new("open-retry");
         let root = dir.path.to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
