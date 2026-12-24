@@ -2662,7 +2662,11 @@ impl RetryServe {
     /// its run number. `agent_step` runs inside the stub with `$1` = the root.
     fn start(tag: &str, ids: &[&str], agent_step: &str, prepare: impl FnOnce(&Path)) -> Self {
         let root = TempMailbox::new(tag);
-        let mut serve = retry_serve_command(&root.path, ids, agent_step, prepare);
+        let serve = retry_serve_command(&root.path, ids, agent_step, prepare);
+        Self::spawn(root, serve)
+    }
+
+    fn spawn(root: TempMailbox, mut serve: Command) -> Self {
         serve
             .args(["--poll-ms", "10"])
             .stdout(std::fs::File::create(root.path.join("stdout")).expect("stdout capture"))
@@ -2863,6 +2867,73 @@ fn serve_retries_completion_without_delivering_again() {
 
     assert_eq!(count_dir(&serve.path("outbox")), 0, "not delivered twice");
     assert_eq!(serve.runs(), 1);
+}
+
+/// A claim that fails while a batch is filling must not cost the members
+/// already claimed: they are answered once, and only the claim is retried.
+#[cfg(unix)]
+#[test]
+fn serve_answers_a_partial_batch_and_retries_only_the_failed_claim() {
+    let root = TempMailbox::new("retry-batch-fill");
+    let events = root.path.join("events.jsonl");
+    let home = root.path.join("home");
+    // The first run answers m-1 and m-2 and blocks the claim of m-4 with a
+    // directory, so the second batch claims m-3 and then fails to fill.
+    let mut command = retry_serve_command(
+        &root.path,
+        &["m-1", "m-2", "m-3", "m-4"],
+        "[ -e \"$1/blocked\" ] || { touch \"$1/blocked\"; mkdir \"$1/inbox/claimed/m-4.json\"; }",
+        |root| {
+            let role = root.join("home/roles/worker");
+            std::fs::create_dir_all(&role).expect("create role home");
+            std::fs::write(role.join("config.json"), "{}").expect("write role config");
+        },
+    );
+    command
+        .args(["--agent-batch-max", "2", "--agent-input", "batch-json"])
+        .args(["--role", "worker"])
+        .env("BATON_HOME", &home)
+        .env("BATON_EVENT_LOG", &events);
+    let mut serve = RetryServe::spawn(root, command);
+
+    serve.wait_for("the failed claim", |s| {
+        s.stderr().contains("mailbox claim failed")
+    });
+    // The claim is still blocked, yet the member claimed before it is done.
+    assert!(serve.path("inbox/done/m-3.json").exists());
+    assert!(serve.path("inbox/pending/m-4.json").exists());
+    assert_eq!(serve.runs(), 2);
+
+    std::fs::remove_dir(serve.path("inbox/claimed/m-4.json")).expect("unblock claim");
+    serve.wait_for("the retried claim", |s| {
+        s.path("inbox/done/m-4.json").exists()
+    });
+    serve.stop();
+
+    assert_eq!(serve.runs(), 3, "two batches, then the retried message");
+    let replies = read_outbox_by_in_reply_to(&serve.path("outbox"));
+    let bodies = ["m-1", "m-2", "m-3", "m-4"].map(|id| replies[id]["body"].clone());
+    assert_eq!(bodies, ["reply 1", "reply 1", "reply 2", "reply 3"]);
+
+    let requests: Vec<String> = std::fs::read_to_string(&events)
+        .expect("read event log")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event is JSON"))
+        .filter(|event| event["event"] == "request")
+        .map(|event| {
+            event["message_id"]
+                .as_str()
+                .expect("message id")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(requests, ["m-1", "m-2", "m-3", "m-4"], "one event each");
+
+    let session = home.join("roles/worker/sessions/retry-conv.jsonl");
+    let report = baton::log::parse_sessions(std::fs::File::open(session).expect("open session"))
+        .expect("session parses");
+    assert_eq!(report.sessions.len(), 1);
+    assert_eq!(report.sessions[0].turns.len(), 4, "one turn each");
 }
 
 #[cfg(unix)]
