@@ -382,12 +382,17 @@ status exposes three identity outcomes:
 
 - `live` means the process is present and its PID identity is corroborated.
 - `dead` means the PID is absent, a zombie, or positively belongs to a
-  different process. Dead records may be removed. On Windows, a recorded Job
-  Object must also be empty or destroyed, and a PID that belongs to a
-  different process is `dead` only when there is a Job Object to confirm it.
+  different process. Dead records may be removed.
 - `unresolved` means the PID exists but the available identity evidence is
   unreadable or insufficient. It is fail-closed: no signal, removal, or failed
   terminal state is inferred from it.
+
+On Windows, once the recorded process is gone, whether its PID is absent or
+belongs to a different process, the recorded Job Object decides. A job with
+active processes makes the record `live`, because descendants still run; an
+empty or destroyed job makes it `dead`; a job that cannot be queried leaves it
+`unresolved`. With no recorded job, an absent PID is `dead` and a PID that
+belongs to a different process is `unresolved`.
 
 Unix tasks add process-group execution liveness on top of that direct-PID
 identity. A task remains `live` while its corroborated direct PID or a
@@ -433,11 +438,9 @@ The resolution ladder is platform-specific:
   PID with a matching key is `live` regardless of whether its recorded Job
   Object name resolves; a missing or inaccessible key is `unresolved`. A
   mismatched key proves that the recorded process exited and Windows reused
-  its PID, so the recorded Job Object decides, as it does for an absent PID:
-  active processes mean `live`, an empty or destroyed job means `dead`, and a
-  failed query, or no recorded job, means `unresolved`. The Job Object is a
-  signaling and descendant-reachability preference, not part of process
-  identity. Task Job Object handles are inherited by the task process so the
+  its PID, so the recorded Job Object decides as described above. While the
+  recorded process lives, the Job Object is a signaling and
+  descendant-reachability preference, not part of process identity. Task Job Object handles are inherited by the task process so the
   named object normally remains available for startup re-adoption while the
   task tree drains. If a name still cannot be opened after a restart, normal
   cancellation, timeout, stop, and cleanup terminate only the recorded PID,

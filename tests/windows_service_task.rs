@@ -187,7 +187,12 @@ fn describe_pid(pid: u32, expected: Option<&str>) -> String {
         )
     };
     if process == 0 {
-        return format!("cannot be opened: {}", std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        // The codes the service itself takes as proof that no such PID exists.
+        return match error.raw_os_error() {
+            Some(2 | 3 | 87) => format!("gone ({error})"),
+            _ => format!("unreadable, cannot be opened: {error}"),
+        };
     }
     let zero = FILETIME {
         dwLowDateTime: 0,
@@ -203,10 +208,10 @@ fn describe_pid(pid: u32, expected: Option<&str>) -> String {
     // SAFETY: close the handle opened above exactly once.
     unsafe { CloseHandle(process) };
     if has_exited {
-        return "exited".to_string();
+        return "gone (exited, but a handle keeps its PID)".to_string();
     }
     if read == FALSE {
-        return format!("live, creation time unreadable: {error}");
+        return format!("unreadable, creation time cannot be read: {error}");
     }
     let key = format!(
         "{:08x}{:08x}",
