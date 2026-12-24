@@ -435,22 +435,12 @@ impl ServicePlatform for WindowsServicePlatform {
         if refresh_sample {
             #[cfg(test)]
             note_task_liveness_probe();
-            let liveness = match process_probe(record.pid) {
-                ProbeResult::Gone => match owner {
-                    Some(job) => match active_job_processes(job) {
-                        Ok(0) => Liveness::Dead,
-                        Ok(_) => Liveness::Live,
-                        Err(_) => Liveness::Unresolved,
-                    },
-                    None => job_tree_liveness(record.job.as_deref()).unwrap_or(Liveness::Dead),
-                },
-                ProbeResult::Unreadable => Liveness::Unresolved,
-                ProbeResult::Present(current) => match &record.started_at {
-                    Some(expected) if expected == &current => Liveness::Live,
-                    Some(_) => Liveness::Unresolved,
-                    None => Liveness::Unresolved,
-                },
-            };
+            let liveness = record_liveness(
+                record.pid,
+                record.started_at.as_deref(),
+                owner,
+                record.job.as_deref(),
+            );
             cache.sample = Some((now_ms, liveness, Instant::now()));
         }
         cache.sample.expect("task liveness cache populated").1
@@ -758,12 +748,17 @@ pub(super) fn record_job_available(name: Option<&str>) -> bool {
 #[cfg(windows)]
 fn classify_job_tree(probe: Result<Option<JobHandle>>) -> Liveness {
     match probe {
-        Ok(Some(job)) => match active_job_processes(&job) {
-            Ok(0) => Liveness::Dead,
-            Ok(_) => Liveness::Live,
-            Err(_) => Liveness::Unresolved,
-        },
+        Ok(Some(job)) => job_handle_liveness(&job),
         Ok(None) => Liveness::Dead,
+        Err(_) => Liveness::Unresolved,
+    }
+}
+
+#[cfg(windows)]
+fn job_handle_liveness(job: &JobHandle) -> Liveness {
+    match active_job_processes(job) {
+        Ok(0) => Liveness::Dead,
+        Ok(_) => Liveness::Live,
         Err(_) => Liveness::Unresolved,
     }
 }
@@ -863,34 +858,57 @@ pub(super) fn spawn_start_key_ok(
     started_at.is_some()
 }
 
-pub(super) fn session_liveness(record: &SessionRecord) -> (Liveness, Option<i64>) {
-    match process_probe(record.pid) {
-        ProbeResult::Gone => (
-            job_tree_liveness(record.job.as_deref()).unwrap_or(Liveness::Dead),
-            None,
-        ),
-        ProbeResult::Unreadable => (Liveness::Unresolved, None),
-        ProbeResult::Present(current) => match &record.started_at {
-            Some(expected) if expected == &current => (Liveness::Live, None),
-            Some(_) => (Liveness::Unresolved, None),
-            None => (Liveness::Unresolved, None),
-        },
+/// Judges a record by its PID probe, its recorded creation key, and its Job
+/// Object. `job` probes the job and runs only when the PID does not decide;
+/// `None` means there is no Job Object to ask.
+fn classify_record(
+    process: ProbeResult<String>,
+    started_at: Option<&str>,
+    job: Option<impl FnOnce() -> Liveness>,
+) -> Liveness {
+    match process {
+        ProbeResult::Gone => job.map_or(Liveness::Dead, |probe| probe()),
+        ProbeResult::Unreadable => Liveness::Unresolved,
+        ProbeResult::Present(current) if started_at == Some(current.as_str()) => Liveness::Live,
+        ProbeResult::Present(_) => Liveness::Unresolved,
     }
 }
 
+/// The liveness ladder every session and task record goes through. The job
+/// evidence comes from `owner`, the supervisor's own handle, when there is
+/// one, and otherwise from the recorded `job_name`.
+fn record_liveness(
+    pid: u32,
+    started_at: Option<&str>,
+    owner: Option<&JobHandle>,
+    job_name: Option<&str>,
+) -> Liveness {
+    let probe_job = || match owner {
+        Some(job) => job_handle_liveness(job),
+        None => job_tree_liveness(job_name).unwrap_or(Liveness::Dead),
+    };
+    let has_job = owner.is_some() || job_name.is_some();
+    classify_record(process_probe(pid), started_at, has_job.then_some(probe_job))
+}
+
+pub(super) fn session_liveness(record: &SessionRecord) -> (Liveness, Option<i64>) {
+    let liveness = record_liveness(
+        record.pid,
+        record.started_at.as_deref(),
+        None,
+        record.job.as_deref(),
+    );
+    (liveness, None)
+}
+
 fn task_liveness(record: &TaskRecord) -> (Liveness, Option<i64>) {
-    match process_probe(record.pid) {
-        ProbeResult::Gone => (
-            job_tree_liveness(record.job.as_deref()).unwrap_or(Liveness::Dead),
-            None,
-        ),
-        ProbeResult::Unreadable => (Liveness::Unresolved, None),
-        ProbeResult::Present(current) => match &record.started_at {
-            Some(expected) if expected == &current => (Liveness::Live, None),
-            Some(_) => (Liveness::Unresolved, None),
-            None => (Liveness::Unresolved, None),
-        },
-    }
+    let liveness = record_liveness(
+        record.pid,
+        record.started_at.as_deref(),
+        None,
+        record.job.as_deref(),
+    );
+    (liveness, None)
 }
 
 pub(super) fn is_task_alive(record: &TaskRecord) -> Liveness {
