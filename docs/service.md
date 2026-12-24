@@ -267,11 +267,15 @@ baton service teardown [--control <dir>] [--force]
   The tail reads the newest per-role JSONL trail, persisted external-agent
   stderr, and the service session's captured stderr on Unix. A missing source
   is skipped and a torn final JSONL line is tolerated; on Windows the
-  Unix-only service-stderr source is simply unavailable. Refreshes are driven
-  by the terminal and `notify`'s native filesystem watcher, with no idle timer
-  or busy polling. The picker does not create mailbox lockfiles: status probes
-  an existing `serve.lock` only, so inspecting an absent mailbox remains
-  side-effect free. A confirmed message is the explicit mutation: it uses the
+  Unix-only service-stderr source is simply unavailable. `notify`'s native
+  filesystem watcher refreshes the picker as soon as a watched path changes. A
+  5 s liveness refresh covers what raises no filesystem event: a dead process,
+  a missing mailbox daemon, and the age of the last activity. It redraws only
+  when the visible text changed. A refresh that fails shows its error above
+  the last good rows and is tried again; a malformed session record is skipped
+  and named in the same place. The picker does not create mailbox lockfiles:
+  status probes an existing `serve.lock` only, so inspecting an absent mailbox
+  remains side-effect free. A confirmed message is the explicit mutation: it uses the
   existing mailbox send path and requires the selected role's live daemon;
   dead, unknown, or role-less destinations show an inline error and leave the
   picker running.

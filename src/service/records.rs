@@ -348,6 +348,14 @@ impl RecordStore {
     }
 
     pub(super) fn list<Record: DeserializeOwned>(&self) -> Result<Vec<Record>> {
+        self.list_with(|message| eprintln!("warning: skipping {message}"))
+    }
+
+    /// `list`, handing each malformed record it skips to `on_malformed`.
+    fn list_with<Record: DeserializeOwned>(
+        &self,
+        mut on_malformed: impl FnMut(&str),
+    ) -> Result<Vec<Record>> {
         let entries = match fs::read_dir(&self.directory) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -367,9 +375,7 @@ impl RecordStore {
             match self.read(&key) {
                 Ok(Some(record)) => records.push(record),
                 Ok(None) => {}
-                Err(BatonError::Decode(message)) => {
-                    eprintln!("warning: skipping {message}");
-                }
+                Err(BatonError::Decode(message)) => on_malformed(&message),
                 Err(err) => return Err(err),
             }
         }
@@ -625,6 +631,13 @@ pub(super) fn remove_session_record(control: &Path, id: &str) -> Result<()> {
 
 pub(super) fn list_session_records(control: &Path) -> Result<Vec<SessionRecord>> {
     session_records(control).list()
+}
+
+pub(super) fn list_session_records_with(
+    control: &Path,
+    on_malformed: impl FnMut(&str),
+) -> Result<Vec<SessionRecord>> {
+    session_records(control).list_with(on_malformed)
 }
 
 pub(super) fn task_start_response_path(control: &Path, request_id: &str) -> Result<PathBuf> {

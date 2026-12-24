@@ -15,11 +15,12 @@ use super::records::sessions_dir;
 use super::records::{
     AwaitConfig, SessionRecord, StartResponse, TaskStartResponse, control_channel,
     control_responses_dir, discard_pending_task_start_request, fresh_request_id, fresh_session_id,
-    list_session_records, list_task_record_ids, list_task_records, mark_task_start_rollback,
-    read_session_record, read_task_record, reclaim_control_responses, reclaim_stale_requests,
-    remove_session_record, responses_dir, start_channel, take_task_start_response_locked,
-    task_cancel_dir, task_channel, task_start_ack_exists, task_start_response_boundary_exists,
-    task_start_response_id, write_session_record, write_start_response,
+    list_session_records, list_session_records_with, list_task_record_ids, list_task_records,
+    mark_task_start_rollback, read_session_record, read_task_record, reclaim_control_responses,
+    reclaim_stale_requests, remove_session_record, responses_dir, start_channel,
+    take_task_start_response_locked, task_cancel_dir, task_channel, task_start_ack_exists,
+    task_start_response_boundary_exists, task_start_response_id, write_session_record,
+    write_start_response,
 };
 use super::task_tick::{self, Liveness, ServicePlatform, remove_reaped_task_record};
 use super::*;
@@ -1975,29 +1976,37 @@ pub(super) fn session_views(control: &Path, session: Option<&str>) -> Result<Vec
         Some(id) => read_session_record(control, id)?.into_iter().collect(),
         None => list_session_records(control)?,
     };
-    Ok(records
-        .into_iter()
-        .map(|record| {
-            let liveness = public_liveness(is_session_alive(&record));
-            let stderr_path = {
-                #[cfg(unix)]
-                {
-                    Some(std::path::PathBuf::from(&record.stderr_path))
-                }
-                #[cfg(not(unix))]
-                {
-                    None
-                }
-            };
-            SessionView {
-                id: record.id,
-                pid: record.pid,
-                spec: record.spec,
-                liveness,
-                stderr_path,
-            }
-        })
-        .collect())
+    Ok(records.into_iter().map(session_view).collect())
+}
+
+/// Every session, handing each malformed record it skips to `on_malformed`.
+pub(super) fn session_views_with(
+    control: &Path,
+    on_malformed: impl FnMut(&str),
+) -> Result<Vec<SessionView>> {
+    let records = list_session_records_with(control, on_malformed)?;
+    Ok(records.into_iter().map(session_view).collect())
+}
+
+fn session_view(record: SessionRecord) -> SessionView {
+    let liveness = public_liveness(is_session_alive(&record));
+    let stderr_path = {
+        #[cfg(unix)]
+        {
+            Some(std::path::PathBuf::from(&record.stderr_path))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    SessionView {
+        id: record.id,
+        pid: record.pid,
+        spec: record.spec,
+        liveness,
+        stderr_path,
+    }
 }
 
 // -- CLI-facing operations ---------------------------------------------

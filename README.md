@@ -288,7 +288,8 @@ error streak.
 
 The picker reads service records, mailbox state, role JSONL trails, saved agent
 diagnostics, and (on Unix) service stderr. It watches those paths with the
-platform's native filesystem watcher and blocks while idle; composing a
+platform's native filesystem watcher and also refreshes every 5 s, so a dead
+session shows as `failed` without a key press; composing a
 message is the explicit exception and enqueues it through the selected role's
 live mailbox. Missing or torn log tails are shown as available, and Windows
 simply omits the Unix-only service-stderr source. Running it from inside a

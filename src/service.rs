@@ -367,14 +367,21 @@ pub(crate) struct SessionView {
 
 /// Lists managed sessions using the same record/liveness mapping as
 /// `service status`. The caller must enforce any host-namespace policy before
-/// invoking this read model.
+/// invoking this read model. A malformed record is skipped and described to
+/// `on_malformed`, never printed: the caller may own the terminal screen.
 #[cfg(any(unix, windows))]
-pub(crate) fn list_session_views(control: &Path) -> Result<Vec<SessionView>> {
-    control::session_views(control, None)
+pub(crate) fn list_session_views(
+    control: &Path,
+    on_malformed: impl FnMut(&str),
+) -> Result<Vec<SessionView>> {
+    control::session_views_with(control, on_malformed)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn list_session_views(_control: &Path) -> Result<Vec<SessionView>> {
+pub(crate) fn list_session_views(
+    _control: &Path,
+    _on_malformed: impl FnMut(&str),
+) -> Result<Vec<SessionView>> {
     Err(BatonError::Io(
         "baton pick requires a supported host (Linux, macOS, or Windows)".to_string(),
     ))
@@ -389,7 +396,7 @@ pub fn service_snapshot(control: &Path) -> Result<ServiceSnapshot> {
         ));
     }
     let live = control::probe_control(control)? == control::ControlLiveness::Live;
-    let active_sessions = list_session_views(control)?
+    let active_sessions = control::session_views(control, None)?
         .into_iter()
         .filter(|record| record.liveness != SessionLiveness::Dead)
         .map(|record| record.id)

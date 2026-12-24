@@ -1,4 +1,9 @@
+//! Checks `baton pick` against a real service with one live session.
 #![cfg(target_os = "linux")]
+
+mod common {
+    pub mod pty;
+}
 
 use std::fs;
 use std::io::Write;
@@ -7,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
+
+use common::pty::{PtySession, screen_rows};
 
 struct TempDir {
     path: PathBuf,
@@ -170,79 +177,138 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
+/// A service running one idle `reviewer` session. The service is torn down
+/// before its files are removed.
+struct LiveSession {
+    service: ServiceGuard,
+    root: TempDir,
+    id: String,
+}
+
+impl LiveSession {
+    fn start(tag: &str) -> Self {
+        let root = TempDir::new(tag);
+        let exe = PathBuf::from(env!("CARGO_BIN_EXE_baton"));
+        let home = root.path.join("home");
+        let control = root.path.join("control");
+        let inbox = root.path.join("inbox");
+        let outbox = root.path.join("outbox");
+        let stub = root.path.join("participant-stub");
+        let captured = root.path.join("received-body");
+        write_stub(&stub);
+
+        let run = Command::new(&exe)
+            .args([
+                "service",
+                "run",
+                "--control",
+                control.to_str().expect("utf-8 control path"),
+            ])
+            .env_clear()
+            .env("BATON_HOME", &home)
+            .env("BATON_PICK_CAPTURE", &captured)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn service run");
+        let service = ServiceGuard {
+            exe: exe.clone(),
+            home: home.clone(),
+            control: control.clone(),
+            child: Some(run),
+        };
+        wait_for_service(&exe, &home, &control);
+
+        let start = Command::new(&exe)
+            .args([
+                "service",
+                "start",
+                "--control",
+                control.to_str().expect("utf-8 control path"),
+                "--inbox",
+                inbox.to_str().expect("utf-8 inbox path"),
+                "--outbox",
+                outbox.to_str().expect("utf-8 outbox path"),
+                "--poll-ms",
+                "20",
+                "--agent-cmd",
+                stub.to_str().expect("utf-8 stub path"),
+                "--role",
+                "reviewer",
+            ])
+            .env_clear()
+            .env("BATON_HOME", &home)
+            .env("BATON_PICK_CAPTURE", &captured)
+            .output()
+            .expect("start managed participant");
+        assert!(
+            start.status.success(),
+            "service start failed: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let id = String::from_utf8_lossy(&start.stdout).trim().to_string();
+        assert!(!id.is_empty(), "service start returned a session id");
+        wait_for_live_session(&exe, &home, &control, &inbox, &id);
+        Self { service, root, id }
+    }
+
+    fn pid(&self) -> libc::pid_t {
+        let status = Command::new(&self.service.exe)
+            .args(["service", "status", "--session", &self.id, "--control"])
+            .arg(&self.service.control)
+            .env_clear()
+            .env("BATON_HOME", &self.service.home)
+            .output()
+            .expect("run service status");
+        let json: serde_json::Value =
+            serde_json::from_slice(&status.stdout).expect("service status is JSON");
+        let pid = json["sessions"][0]["pid"].as_i64().expect("session pid");
+        libc::pid_t::try_from(pid).expect("pid fits pid_t")
+    }
+}
+
+#[test]
+fn killed_session_turns_failed_without_a_key_press() {
+    let session = LiveSession::start("killed-session");
+    let mut command = Command::new(&session.service.exe);
+    command
+        .args(["pick", "--control"])
+        .arg(&session.service.control)
+        .env_clear()
+        .env("BATON_HOME", &session.service.home)
+        .env("TERM", "xterm-256color");
+    let mut picker = PtySession::spawn(command, 110, 24);
+    let shows = |state: &'static str| {
+        move |screen: &vt100::Screen| {
+            let row = screen_rows(screen).swap_remove(3);
+            if row.starts_with(&format!("> [{state:<6}] reviewer ")) {
+                Ok(())
+            } else {
+                Err(format!("the session row should be {state}: {row:?}"))
+            }
+        }
+    };
+    picker.wait_for("live session", shows("idle"));
+
+    // SAFETY: plain syscall; the pid is this test's own session process.
+    let killed = unsafe { libc::kill(session.pid(), libc::SIGKILL) };
+    assert_eq!(killed, 0, "kill: {}", std::io::Error::last_os_error());
+    picker.wait_for_within(Duration::from_secs(7), "dead session", shows("failed"));
+
+    picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
+}
+
 #[test]
 fn picker_message_reaches_the_live_stub_participant() {
-    let root = TempDir::new("send-integration");
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_baton"));
-    let home = root.path.join("home");
-    let control = root.path.join("control");
-    let inbox = root.path.join("inbox");
-    let outbox = root.path.join("outbox");
-    let stub = root.path.join("participant-stub");
-    let captured = root.path.join("received-body");
-    let transcript = root.path.join("picker-transcript");
-    write_stub(&stub);
-
-    let run = Command::new(&exe)
-        .args([
-            "service",
-            "run",
-            "--control",
-            control.to_str().expect("utf-8 control path"),
-        ])
-        .env_clear()
-        .env("BATON_HOME", &home)
-        .env("BATON_PICK_CAPTURE", &captured)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn service run");
-    let mut service = ServiceGuard {
-        exe: exe.clone(),
-        home: home.clone(),
-        control: control.clone(),
-        child: Some(run),
-    };
-    wait_for_service(&exe, &home, &control);
-
-    let start = Command::new(&exe)
-        .args([
-            "service",
-            "start",
-            "--control",
-            control.to_str().expect("utf-8 control path"),
-            "--inbox",
-            inbox.to_str().expect("utf-8 inbox path"),
-            "--outbox",
-            outbox.to_str().expect("utf-8 outbox path"),
-            "--poll-ms",
-            "20",
-            "--agent-cmd",
-            stub.to_str().expect("utf-8 stub path"),
-            "--role",
-            "reviewer",
-        ])
-        .env_clear()
-        .env("BATON_HOME", &home)
-        .env("BATON_PICK_CAPTURE", &captured)
-        .output()
-        .expect("start managed participant");
-    assert!(
-        start.status.success(),
-        "service start failed: {}",
-        String::from_utf8_lossy(&start.stderr)
-    );
-    let session_id = String::from_utf8_lossy(&start.stdout).trim().to_string();
-    assert!(
-        !session_id.is_empty(),
-        "service start returned a session id"
-    );
-    wait_for_live_session(&exe, &home, &control, &inbox, &session_id);
+    let mut session = LiveSession::start("send-integration");
+    let captured = session.root.path.join("received-body");
+    let transcript = session.root.path.join("picker-transcript");
 
     let command = format!(
         "{} pick --control {}",
-        shell_quote(&exe),
-        shell_quote(&control)
+        shell_quote(&session.service.exe),
+        shell_quote(&session.service.control)
     );
     let mut picker = Command::new("script")
         .args([
@@ -255,7 +321,7 @@ fn picker_message_reaches_the_live_stub_participant() {
             transcript.to_str().expect("utf-8 transcript path"),
         ])
         .env_clear()
-        .env("BATON_HOME", &home)
+        .env("BATON_HOME", &session.service.home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -275,7 +341,7 @@ fn picker_message_reaches_the_live_stub_participant() {
     let picker_output = picker.wait_with_output().expect("wait for picker");
     input_thread.join().expect("picker input thread");
     wait_for_file(&captured);
-    service.teardown();
+    session.service.teardown();
 
     assert!(
         picker_output.status.success(),

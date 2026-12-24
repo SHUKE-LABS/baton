@@ -1,18 +1,19 @@
 //! Terminal picker for service-managed sessions.
 //!
 //! The picker owns no service or mailbox handles. It takes point-in-time
-//! snapshots of the durable service registry, then waits for terminal or
-//! filesystem events before taking another one. Session inspection does not
-//! mutate service state; an explicit operator action can enqueue a message for
-//! the selected role through its existing mailbox.
+//! snapshots of the durable service registry: one after every filesystem event
+//! and one every `REFRESH_INTERVAL`, because a process death and the passing of
+//! time raise no event. Session inspection does not mutate service state; an
+//! explicit operator action can enqueue a message for the selected role through
+//! its existing mailbox.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -36,6 +37,7 @@ const MAX_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_TAIL_LINES: usize = 28;
 const MAX_CELL_WIDTH: usize = 96;
 const MAX_RUNTIME: Duration = Duration::from_secs(900);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub fn run(control: Option<String>) -> Result<()> {
     let control = roles::resolve_control_dir(control)?;
@@ -53,10 +55,23 @@ pub fn run(control: Option<String>) -> Result<()> {
     model.render()?;
 
     let mut deferred_input = None;
-    while let Ok(event) = match deferred_input.take() {
-        Some(event) => Ok(UiEvent::Input(event)),
-        None => ui_rx.recv(),
-    } {
+    let mut next_refresh = Instant::now() + REFRESH_INTERVAL;
+    loop {
+        // A due refresh goes first, so no stream of events can postpone it.
+        let wait = next_refresh.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            next_refresh = Instant::now() + REFRESH_INTERVAL;
+            model.refresh_screen(&mut watcher)?;
+            continue;
+        }
+        let event = match deferred_input.take() {
+            Some(event) => UiEvent::Input(event),
+            None => match ui_rx.recv_timeout(wait) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
         match event {
             UiEvent::Input(event) => {
                 if model.handle_input(event) {
@@ -65,19 +80,17 @@ pub fn run(control: Option<String>) -> Result<()> {
                 model.render()?;
             }
             UiEvent::Refresh => {
-                loop {
+                while Instant::now() < next_refresh {
                     match ui_rx.try_recv() {
                         Ok(UiEvent::Refresh) => {}
                         Ok(UiEvent::Input(event)) => {
                             deferred_input = Some(event);
                             break;
                         }
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                        Err(_) => break,
                     }
                 }
-                model.refresh()?;
-                watcher.refresh(model.watch_paths())?;
-                model.render()?;
+                model.refresh_screen(&mut watcher)?;
             }
         }
     }
@@ -158,6 +171,13 @@ struct SessionRow {
     detail: Option<String>,
 }
 
+/// What one draw puts on the terminal.
+#[derive(PartialEq, Eq)]
+struct Frame {
+    size: (u16, u16),
+    lines: Vec<String>,
+}
+
 struct PickerModel {
     control: PathBuf,
     home: RolesHome,
@@ -167,6 +187,9 @@ struct PickerModel {
     compose_body: String,
     compose_target: Option<String>,
     notice: Option<String>,
+    /// What the latest refresh could not read.
+    refresh_problem: Option<String>,
+    drawn: Option<Frame>,
 }
 
 fn row_state(
@@ -192,12 +215,34 @@ impl PickerModel {
             compose_body: String::new(),
             compose_target: None,
             notice: None,
+            refresh_problem: None,
+            drawn: None,
         }
+    }
+
+    /// Takes a new snapshot and draws it if it looks different. A failed one is
+    /// shown above the last good rows; the next refresh tries again.
+    fn refresh_screen(&mut self, watcher: &mut WatchState) -> Result<()> {
+        if let Err(err) = self
+            .refresh()
+            .and_then(|()| watcher.refresh(self.watch_paths()))
+        {
+            self.refresh_problem = Some(format!("refresh failed: {err}"));
+        }
+        let frame = self.frame();
+        if self.drawn.as_ref() == Some(&frame) {
+            return Ok(());
+        }
+        self.draw(frame)
     }
 
     fn refresh(&mut self) -> Result<()> {
         let selected_id = self.selected_row().map(|row| row.view.id.clone());
-        let views = service::list_session_views(&self.control)?;
+        let mut skipped = None;
+        let views = service::list_session_views(&self.control, |message| {
+            skipped = Some(format!("skipping {message}"));
+        })?;
+        self.refresh_problem = skipped;
         let mut rows = views
             .into_iter()
             .map(|view| self.build_row(view))
@@ -406,7 +451,12 @@ impl PickerModel {
         paths
     }
 
-    fn render(&self) -> Result<()> {
+    fn render(&mut self) -> Result<()> {
+        let frame = self.frame();
+        self.draw(frame)
+    }
+
+    fn frame(&self) -> Frame {
         let (width, height) = size().unwrap_or((120, 40));
         let (width, height) = if width == 0 || height == 0 {
             (120, 40)
@@ -418,17 +468,34 @@ impl PickerModel {
             Screen::Tail => self.render_tail(height),
             Screen::Compose => self.render_compose(height),
         };
+        if let Some(problem) = &self.refresh_problem {
+            // Every screen leaves its third line blank, so nothing moves.
+            lines.resize(lines.len().max(3), String::new());
+            lines[2] = problem.clone();
+        }
         lines.truncate(height.saturating_sub(1) as usize);
+        for line in &mut lines {
+            *line = fit(line, width as usize);
+        }
+        Frame {
+            size: (width, height),
+            lines,
+        }
+    }
+
+    fn draw(&mut self, frame: Frame) -> Result<()> {
         let mut out = io::stdout();
         queue!(out, Clear(ClearType::All)).map_err(|err| terminal_error("draw picker", err))?;
-        for (row, line) in (0..height).zip(&lines) {
+        for (row, line) in (0..frame.size.1).zip(&frame.lines) {
             // Raw mode turns off newline translation, so `\n` would not return
             // to column 0.
-            queue!(out, MoveTo(0, row), Print(fit(line, width as usize)))
+            queue!(out, MoveTo(0, row), Print(line))
                 .map_err(|err| terminal_error("draw picker", err))?;
         }
         out.flush()
-            .map_err(|err| terminal_error("flush picker", err))
+            .map_err(|err| terminal_error("flush picker", err))?;
+        self.drawn = Some(frame);
+        Ok(())
     }
 
     fn render_list(&self, height: u16) -> Vec<String> {
@@ -765,7 +832,7 @@ impl WatchState {
             let Some(candidate) = existing_watch_path(&path) else {
                 continue;
             };
-            if !self.watched.insert(candidate.clone()) {
+            if self.watched.contains(&candidate) {
                 continue;
             }
             self.watcher
@@ -773,6 +840,7 @@ impl WatchState {
                 .map_err(|err| {
                     BatonError::Io(format!("could not watch {}: {err}", candidate.display()))
                 })?;
+            self.watched.insert(candidate);
         }
         Ok(())
     }
@@ -1339,16 +1407,18 @@ mod tests {
         let sessions = root.join("sessions");
         fs::create_dir_all(&sessions).expect("create session registry");
         assert!(
-            service::list_session_views(&root)
+            service::list_session_views(&root, |message| panic!("{message}"))
                 .expect("empty registry is readable")
                 .is_empty()
         );
         fs::write(sessions.join("broken.json"), "{ not json").expect("write malformed record");
+        let mut skipped = Vec::new();
         assert!(
-            service::list_session_views(&root)
+            service::list_session_views(&root, |message| skipped.push(message.to_string()))
                 .expect("malformed records are skipped")
                 .is_empty()
         );
+        assert_eq!(skipped.len(), 1, "skipped: {skipped:?}");
         let _ = fs::remove_dir_all(root);
     }
 
