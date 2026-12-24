@@ -3,12 +3,20 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FALSE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, FALSE, FILETIME, WAIT_OBJECT_0};
+use windows_sys::Win32::System::JobObjects::{
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation, OpenJobObjectW,
+    QueryInformationJobObject,
+};
+use windows_sys::Win32::System::SystemServices::JOB_OBJECT_QUERY;
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
 };
 
 fn baton(args: &[&str]) -> std::process::Output {
@@ -31,14 +39,204 @@ fn wait_for_service(control: &str) {
     panic!("Windows baton service did not acquire its control lock");
 }
 
+/// Numbers diagnostics directories and supervisor stderr files.
+static DIAGNOSTICS_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Which test used which service root, and when: `(root, event)` in order.
+static ROOT_EVENTS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+fn epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before epoch")
+        .as_millis()
+}
+
+fn note_root_event(root: &Path, event: &str) {
+    let test = thread::current().name().unwrap_or("unnamed").to_string();
+    ROOT_EVENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((
+            root.to_path_buf(),
+            format!("{} {test}: {event}", epoch_ms()),
+        ));
+}
+
 struct ServiceGuard {
     root: PathBuf,
     control: PathBuf,
+    /// Supervisor stderr files. Kept outside `root` so that nothing which
+    /// removes the root can remove the evidence of it.
+    diagnostics: PathBuf,
     run: Option<Child>,
+}
+
+impl ServiceGuard {
+    /// A `baton service run` command on this guard's control directory, with
+    /// its stderr captured in a file of its own.
+    fn supervisor(&self) -> Command {
+        let sequence = DIAGNOSTICS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stderr = self
+            .diagnostics
+            .join(format!("supervisor-{sequence:04}.stderr"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_baton"));
+        command.args(["service", "run", "--control"]);
+        command.arg(&self.control);
+        command.stdout(Stdio::null());
+        command.stderr(File::create(&stderr).expect("create supervisor stderr file"));
+        command
+    }
+
+    /// Everything known about `task_id` and this guard's service, for the
+    /// panic message of a wait that gave up.
+    fn describe_task(&self, task_id: &str) -> String {
+        let mut report = String::new();
+        let record_path = self.control.join("tasks").join(format!("{task_id}.json"));
+        match fs::read_to_string(&record_path) {
+            Ok(raw) => {
+                report.push_str(&format!("task record: {raw}\n"));
+                match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(record) => {
+                        let pid = record["pid"].as_u64().unwrap_or_default() as u32;
+                        report.push_str(&format!(
+                            "recorded pid {pid}: {}\nrecorded job: {}\n",
+                            describe_pid(pid, record["started_at"].as_str()),
+                            describe_job(record["job"].as_str()),
+                        ));
+                    }
+                    Err(err) => report.push_str(&format!("task record is not JSON: {err}\n")),
+                }
+            }
+            Err(err) => report.push_str(&format!("task record {record_path:?}: {err}\n")),
+        }
+        report.push_str("tests on this service root:\n");
+        for (_, event) in ROOT_EVENTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(root, _)| *root == self.root)
+        {
+            report.push_str(&format!("  {event}\n"));
+        }
+        report.push_str("control directory:\n");
+        list_files(&self.control, &mut report);
+        for path in sorted_entries(&self.diagnostics).unwrap_or_default() {
+            report.push_str(&format!(
+                "{}:\n{}\n",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                fs::read_to_string(&path).unwrap_or_else(|err| format!("unreadable: {err}")),
+            ));
+        }
+        report
+    }
+}
+
+fn sorted_entries(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+fn list_files(dir: &Path, report: &mut String) {
+    match sorted_entries(dir) {
+        Ok(paths) => {
+            for path in paths {
+                if path.is_dir() {
+                    list_files(&path, report);
+                } else {
+                    report.push_str(&format!("  {}\n", path.display()));
+                }
+            }
+        }
+        Err(err) => report.push_str(&format!("  {}: {err}\n", dir.display())),
+    }
+}
+
+/// Says whether `pid` is gone, unreadable, or live, and for a live process
+/// whether its creation key is the `expected` one a task record stores.
+fn describe_pid(pid: u32, expected: Option<&str>) -> String {
+    // SAFETY: the access mask only queries and waits on the process.
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            FALSE,
+            pid,
+        )
+    };
+    if process == 0 {
+        return format!("cannot be opened: {}", std::io::Error::last_os_error());
+    }
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `process` is the live handle opened above.
+    let has_exited = unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0;
+    // SAFETY: every FILETIME pointer is writable and `process` is valid.
+    let read =
+        unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: close the handle opened above exactly once.
+    unsafe { CloseHandle(process) };
+    if has_exited {
+        return "exited".to_string();
+    }
+    if read == FALSE {
+        return format!("live, creation time unreadable: {error}");
+    }
+    let key = format!(
+        "{:08x}{:08x}",
+        created.dwHighDateTime, created.dwLowDateTime
+    );
+    let matches = expected == Some(key.as_str());
+    format!("live, creation key {key}, recorded {expected:?}, same process: {matches}")
+}
+
+/// Says whether the named Job Object is absent, and otherwise how many
+/// active processes it has.
+fn describe_job(name: Option<&str>) -> String {
+    let Some(name) = name else {
+        return "none recorded".to_string();
+    };
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a valid, NUL-terminated UTF-16 string.
+    let job = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, wide.as_ptr()) };
+    if job == 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(2 | 3) => format!("{name} is absent ({error})"),
+            _ => format!("{name} cannot be opened: {error}"),
+        };
+    }
+    let mut info = std::mem::MaybeUninit::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>::zeroed();
+    // SAFETY: `info` is writable storage of the exact structure requested.
+    let read = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAccountingInformation,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: close the handle opened above exactly once.
+    unsafe { CloseHandle(job) };
+    if read == FALSE {
+        return format!("{name} cannot be queried: {error}");
+    }
+    // SAFETY: zeroed storage, filled in by the successful query.
+    let active = unsafe { info.assume_init() }.ActiveProcesses;
+    format!("{name} has {active} active processes")
 }
 
 impl Drop for ServiceGuard {
     fn drop(&mut self) {
+        note_root_event(&self.root, "teardown begins");
         let control = self.control.to_string_lossy().into_owned();
         let _ = baton(&["service", "teardown", "--control", &control, "--force"]);
         if let Some(mut run) = self.run.take() {
@@ -46,6 +244,7 @@ impl Drop for ServiceGuard {
             let _ = run.wait();
         }
         let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.diagnostics);
     }
 }
 
@@ -64,19 +263,24 @@ fn start_service_with_env(environment: Option<(&str, &PathBuf)>) -> ServiceGuard
     ));
     let control = root.join("control");
     fs::create_dir_all(&root).expect("create Windows service test root");
-    let mut run = Command::new(env!("CARGO_BIN_EXE_baton"));
-    run.args(["service", "run", "--control", control.to_str().unwrap()]);
+    note_root_event(&root, "service starts");
+    let diagnostics = std::env::temp_dir().join(format!(
+        "baton-windows-service-diagnostics-{}-{nanos}-{}",
+        std::process::id(),
+        DIAGNOSTICS_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&diagnostics).expect("create Windows service diagnostics directory");
+    let mut guard = ServiceGuard {
+        root,
+        control,
+        diagnostics,
+        run: None,
+    };
+    let mut run = guard.supervisor();
     if let Some((name, value)) = environment {
         run.env(name, value);
     }
-    run.stdout(Stdio::null());
-    run.stderr(Stdio::null());
-    let run = run.spawn().expect("spawn Windows baton service");
-    let guard = ServiceGuard {
-        root,
-        control,
-        run: Some(run),
-    };
+    guard.run = Some(run.spawn().expect("spawn Windows baton service"));
     wait_for_service(guard.control.to_str().unwrap());
     guard
 }
@@ -261,12 +465,26 @@ fn start_session(guard: &ServiceGuard) -> String {
 }
 
 /// Polls `task status` until the task leaves `running`, returning its
-/// terminal state, exit code, and elapsed milliseconds.
-fn wait_for_terminal_task(control: &str, task_id: &str) -> (String, Option<i64>, Option<u64>) {
+/// terminal state, exit code, and elapsed milliseconds. Giving up panics
+/// with every status change seen and [`ServiceGuard::describe_task`].
+fn wait_for_terminal_task(
+    guard: &ServiceGuard,
+    task_id: &str,
+) -> (String, Option<i64>, Option<u64>) {
+    let control = guard.control.to_str().unwrap();
     let mut last_status = String::new();
+    let mut changes = String::new();
     for _ in 0..200 {
         let status = baton(&["task", "status", "--control", control, "--task", task_id]);
-        last_status = String::from_utf8_lossy(&status.stdout).into_owned();
+        let current = format!(
+            "{}{}",
+            String::from_utf8_lossy(&status.stdout).trim_end(),
+            String::from_utf8_lossy(&status.stderr).trim_end()
+        );
+        if current != last_status {
+            changes.push_str(&format!("  {} {current}\n", epoch_ms()));
+            last_status = current;
+        }
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&status.stdout) {
             let state = json["tasks"][0]["state"]
                 .as_str()
@@ -284,7 +502,11 @@ fn wait_for_terminal_task(control: &str, task_id: &str) -> (String, Option<i64>,
         }
         thread::sleep(Duration::from_millis(100));
     }
-    panic!("task {task_id} did not reach a terminal state in time; last status: {last_status}");
+    panic!(
+        "task {task_id} did not reach a terminal state in time; last status: {last_status}\n\
+         status changes:\n{changes}{}",
+        guard.describe_task(task_id)
+    );
 }
 
 /// #386: `task start --env` never persists a credential value. The client
@@ -338,7 +560,7 @@ fn windows_task_start_does_not_persist_credential_env_values() {
         "stderr names the dropped credential, never its value: {stderr}"
     );
     let task_id = String::from_utf8_lossy(&start.stdout).trim().to_string();
-    let (state, _, _) = wait_for_terminal_task(&control, &task_id);
+    let (state, _, _) = wait_for_terminal_task(&guard, &task_id);
     assert_eq!(state, "completed");
 
     let record: serde_json::Value = serde_json::from_slice(
@@ -553,10 +775,7 @@ fn windows_rehydrated_tasks_remain_live_and_controllable() {
     let old_status = old_run.wait().expect("initial service supervisor exits");
     assert!(!old_status.success(), "initial supervisor was interrupted");
 
-    let mut restarted = Command::new(env!("CARGO_BIN_EXE_baton"));
-    restarted.args(["service", "run", "--control", &control]);
-    restarted.stdout(Stdio::null());
-    restarted.stderr(Stdio::null());
+    let mut restarted = guard.supervisor();
     guard.run = Some(
         restarted
             .spawn()
@@ -591,10 +810,10 @@ fn windows_rehydrated_tasks_remain_live_and_controllable() {
         "rehydrated task cancel failed: {}",
         String::from_utf8_lossy(&cancel.stderr)
     );
-    let (state, _, _) = wait_for_terminal_task(&control, &cancel_task_id);
+    let (state, _, _) = wait_for_terminal_task(&guard, &cancel_task_id);
     assert_eq!(state, "cancelled");
 
-    let (state, _, _) = wait_for_terminal_task(&control, &timeout_task_id);
+    let (state, _, _) = wait_for_terminal_task(&guard, &timeout_task_id);
     assert_eq!(state, "timeout");
 }
 
@@ -661,10 +880,7 @@ fn windows_rehydrated_descendant_drain_reaches_terminal_state() {
     let old_status = old_run.wait().expect("initial service supervisor exits");
     assert!(!old_status.success(), "initial supervisor was interrupted");
 
-    let mut restarted = Command::new(env!("CARGO_BIN_EXE_baton"));
-    restarted.args(["service", "run", "--control", &control]);
-    restarted.stdout(Stdio::null());
-    restarted.stderr(Stdio::null());
+    let mut restarted = guard.supervisor();
     guard.run = Some(
         restarted
             .spawn()
@@ -672,7 +888,7 @@ fn windows_rehydrated_descendant_drain_reaches_terminal_state() {
     );
     wait_for_service(&control);
 
-    let (state, exit_code, _) = wait_for_terminal_task(&control, &task_id);
+    let (state, exit_code, _) = wait_for_terminal_task(&guard, &task_id);
     assert_eq!(state, "failed");
     assert_eq!(exit_code, None);
 }
@@ -727,10 +943,7 @@ fn windows_task_finished_during_downtime_finalizes_after_restart() {
     // restart.
     thread::sleep(Duration::from_millis(3000));
 
-    let mut restarted = Command::new(env!("CARGO_BIN_EXE_baton"));
-    restarted.args(["service", "run", "--control", &control]);
-    restarted.stdout(Stdio::null());
-    restarted.stderr(Stdio::null());
+    let mut restarted = guard.supervisor();
     guard.run = Some(
         restarted
             .spawn()
@@ -738,7 +951,7 @@ fn windows_task_finished_during_downtime_finalizes_after_restart() {
     );
     wait_for_service(&control);
 
-    let (state, exit_code, _) = wait_for_terminal_task(&control, &task_id);
+    let (state, exit_code, _) = wait_for_terminal_task(&guard, &task_id);
     assert_eq!(state, "failed");
     assert_eq!(exit_code, None);
 }
@@ -782,7 +995,7 @@ fn windows_task_successful_direct_child_with_surviving_descendant_completes() {
     let task_id = String::from_utf8_lossy(&task.stdout).trim().to_string();
     assert!(!task_id.is_empty(), "task start returned a task id");
 
-    let (state, exit_code, elapsed_ms) = wait_for_terminal_task(&control, &task_id);
+    let (state, exit_code, elapsed_ms) = wait_for_terminal_task(&guard, &task_id);
     assert_eq!(state, "completed", "successful direct child must complete");
     assert_eq!(exit_code, Some(0), "real exit code must be recorded");
     assert!(
@@ -829,7 +1042,7 @@ fn windows_task_failed_direct_child_with_surviving_descendant_keeps_exit_code() 
     let task_id = String::from_utf8_lossy(&task.stdout).trim().to_string();
     assert!(!task_id.is_empty(), "task start returned a task id");
 
-    let (state, exit_code, _elapsed_ms) = wait_for_terminal_task(&control, &task_id);
+    let (state, exit_code, _elapsed_ms) = wait_for_terminal_task(&guard, &task_id);
     assert_eq!(state, "failed", "non-zero direct child must fail");
     assert_eq!(exit_code, Some(7), "real exit code must be recorded");
 }
@@ -943,10 +1156,7 @@ fn windows_task_start_rolls_back_prepared_record_after_supervisor_loss() {
         "lost task-start request is removed from both pending states"
     );
 
-    let mut restarted = Command::new(env!("CARGO_BIN_EXE_baton"));
-    restarted.args(["service", "run", "--control", &control]);
-    restarted.stdout(Stdio::null());
-    restarted.stderr(Stdio::null());
+    let mut restarted = guard.supervisor();
     guard.run = Some(
         restarted
             .spawn()
@@ -1085,11 +1295,8 @@ fn windows_task_start_reconcile_keeps_rollback_marker_until_cleanup() {
         .expect("stop initial service before barrier run");
     let _ = old_run.wait();
 
-    let mut run = Command::new(env!("CARGO_BIN_EXE_baton"));
-    run.args(["service", "run", "--control", &control]);
+    let mut run = guard.supervisor();
     run.env("BATON_TEST_TASK_ROLLBACK_RECONCILE_BARRIER", &barrier);
-    run.stdout(Stdio::null());
-    run.stderr(Stdio::null());
     let mut run_child = run.spawn().expect("spawn reconciliation service");
     wait_for_service(&control);
 
@@ -1117,10 +1324,7 @@ fn windows_task_start_reconcile_keeps_rollback_marker_until_cleanup() {
         "service was interrupted at the rollback boundary"
     );
 
-    let mut restarted = Command::new(env!("CARGO_BIN_EXE_baton"));
-    restarted.args(["service", "run", "--control", &control]);
-    restarted.stdout(Stdio::null());
-    restarted.stderr(Stdio::null());
+    let mut restarted = guard.supervisor();
     guard.run = Some(restarted.spawn().expect("spawn restarted service"));
     wait_for_service(&control);
 
@@ -1224,10 +1428,7 @@ fn windows_task_start_response_write_failure_retries_committed_record() {
         "service after response failure was interrupted"
     );
 
-    let mut restarted = Command::new(env!("CARGO_BIN_EXE_baton"));
-    restarted.args(["service", "run", "--control", &control]);
-    restarted.stdout(Stdio::null());
-    restarted.stderr(Stdio::null());
+    let mut restarted = guard.supervisor();
     guard.run = Some(restarted.spawn().expect("spawn response retry service"));
     wait_for_service(&control);
 
@@ -1367,10 +1568,7 @@ fn windows_task_start_claim_ack_cleanup_survives_client_loss() {
         "service after client loss was interrupted"
     );
 
-    let mut restarted = Command::new(env!("CARGO_BIN_EXE_baton"));
-    restarted.args(["service", "run", "--control", &control]);
-    restarted.stdout(Stdio::null());
-    restarted.stderr(Stdio::null());
+    let mut restarted = guard.supervisor();
     guard.run = Some(restarted.spawn().expect("spawn restarted service"));
     wait_for_service(&control);
     // `service_running` flips once the control lock is held, before the
