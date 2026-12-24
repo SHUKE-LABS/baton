@@ -10,7 +10,7 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.22.6 … v0.21.10 (2026-12-24)
+## v0.22.7 … v0.21.10 (2026-12-24)
 
 ### Features
 - feat(pick): label, tail and message sessions that have no role (#431) (#447)
@@ -26,6 +26,7 @@ _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 - fix(service): ignore other groups' process states in the macOS group scan (#451) (#452)
 - fix(service/windows): end a task whose PID was reused after it exited (#439) (#453)
 - fix(release): publish the root npm package only after npm serves every platform package (#440) (#457)
+- fix(release): push branch and tag atomically and skip orphan tags (#445) (#458)
 
 ### Other Changes
 - test(service): wait for process state in four racy tests (#433) (#449)
