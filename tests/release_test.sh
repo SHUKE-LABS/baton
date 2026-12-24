@@ -961,6 +961,113 @@ test_patch_release_updates_manifest_lock_and_matching_tag() (
         "patch lockfile matches tag"
 )
 
+# Leave v0.1.1 on a side branch and two commits since v0.1.0 on the original one.
+make_orphan_tag_fixture() {
+    local repo="${1}" release_branch
+
+    make_fixture "${repo}"
+    release_branch="$(git -C "${repo}" branch --show-current)"
+    git -C "${repo}" checkout -q -b rejected-release
+    git -C "${repo}" commit -q --allow-empty -m "fix: rejected release"
+    git -C "${repo}" tag v0.1.1
+    git -C "${repo}" checkout -q "${release_branch}"
+    git -C "${repo}" commit -q --allow-empty -m "feat: first change since the release"
+    git -C "${repo}" commit -q --allow-empty -m "fix: second change since the release"
+}
+
+test_orphan_next_tag_is_skipped() (
+    set -euo pipefail
+    local repo orphan_before tag
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    make_orphan_tag_fixture "${repo}"
+    orphan_before="$(git -C "${repo}" rev-parse v0.1.1)"
+
+    tag="$(cd "${repo}" && release_create_tag 2>"${repo}/stderr.log")"
+
+    assert_eq "v0.1.2" "${tag}" "next free patch tag, alone on stdout"
+    grep -qF "'v0.1.1'" "${repo}/stderr.log" || \
+        fail "stderr must name the skipped tag: $(<"${repo}/stderr.log")"
+    assert_eq "0.1.2" "$(cd "${repo}" && release_manifest_version)" \
+        "manifest matches the tag after a skip"
+    assert_eq "0.1.2" "$(cd "${repo}" && release_lockfile_version)" \
+        "lockfile matches the tag after a skip"
+    (cd "${repo}" && release_verify_docs)
+    assert_eq "$(git -C "${repo}" rev-parse HEAD)" \
+        "$(git -C "${repo}" rev-parse "v0.1.2^{commit}")" \
+        "new tag points at the release commit"
+    assert_eq "${orphan_before}" "$(git -C "${repo}" rev-parse v0.1.1)" \
+        "skipped tag is not moved"
+)
+
+test_release_after_skipped_tag_covers_every_commit() (
+    set -euo pipefail
+    local repo tag expected notes changelog
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    make_orphan_tag_fixture "${repo}"
+    # Two dates, so the changelog renders the new release as its own group.
+    tag="$(
+        cd "${repo}"
+        export GIT_COMMITTER_DATE="2026-01-01T12:00:00+0000"
+        release_create_tag 2>/dev/null
+    )"
+    expected="- feat: first change since the release
+- fix: second change since the release"
+
+    notes="$(cd "${repo}" && release_generate_release_notes "${tag}")"
+    assert_eq "${expected}" "$(printf '%s\n' "${notes}" | grep '^- ')" \
+        "release notes cover every commit since the last tag in history"
+
+    changelog="$(cd "${repo}" && release_generate_changelog -)"
+    assert_eq "${expected}" \
+        "$(printf '%s\n' "${changelog}" | sed -n "/^## ${tag} /,/^## v0.1.0 /p" | grep '^- ')" \
+        "changelog covers every commit since the last tag in history"
+)
+
+# Run the workflow's own push command against a remote whose main moved after
+# the release checkout.
+test_rejected_release_push_leaves_no_tag() (
+    set -euo pipefail
+    local root push_command tag_expression tag remote_main status=0
+    root="$(mktemp -d)"
+    trap 'rm -rf "${root}"' EXIT
+
+    # Windows checkouts may use CRLF, which neither the command nor the
+    # version-file parsers accept.
+    push_command="$(tr -d '\r' <"${ROOT}/.github/workflows/release.yml" | \
+        sed -n 's/^ *run: \(git push .*\)$/\1/p')"
+    assert_eq "1" "$(printf '%s\n' "${push_command}" | grep -c '^git push ')" \
+        "exactly one git push in release.yml"
+
+    mkdir "${root}/seed"
+    make_fixture "${root}/seed"
+    git -C "${root}/seed" branch -M main
+    git clone -q --bare "${root}/seed" "${root}/remote.git"
+    git clone -q -c core.autocrlf=false "${root}/remote.git" "${root}/checkout"
+    git -C "${root}/checkout" config user.email "release-test@baton.local"
+    git -C "${root}/checkout" config user.name "baton release test"
+    git -C "${root}/checkout" commit -q --allow-empty -m "fix: release me"
+    tag="$(cd "${root}/checkout" && release_create_tag)"
+
+    git -C "${root}/seed" commit -q --allow-empty -m "fix: main moved"
+    git -C "${root}/seed" push -q "${root}/remote.git" main
+    remote_main="$(git -C "${root}/remote.git" rev-parse main)"
+
+    tag_expression='${{ steps.release.outputs.tag }}'
+    push_command="${push_command//"${tag_expression}"/${tag}}"
+    (cd "${root}/checkout" && GITHUB_REF_NAME=main bash -c "${push_command}") \
+        >"${root}/push.log" 2>&1 || status="$?"
+
+    assert_rc_nonzero "${status}"
+    grep -qF '[rejected]' "${root}/push.log" || \
+        fail "the push must fail because main moved: $(<"${root}/push.log")"
+    assert_eq "${remote_main}" "$(git -C "${root}/remote.git" rev-parse main)" \
+        "remote main is unchanged"
+    assert_eq "v0.1.0" "$(git -C "${root}/remote.git" tag --list)" \
+        "remote has no new tag"
+)
+
 # Commit and tag with pinned dates so the changelog's date grouping is
 # deterministic regardless of when or where the suite runs.
 changelog_commit() {
@@ -1269,6 +1376,9 @@ tests=(
     test_unreachable_higher_tag_is_ignored
     test_release_updates_manifest_lock_and_matching_tag
     test_patch_release_updates_manifest_lock_and_matching_tag
+    test_orphan_next_tag_is_skipped
+    test_release_after_skipped_tag_covers_every_commit
+    test_rejected_release_push_leaves_no_tag
     test_generate_changelog_headings_and_tag_grouping
     test_generate_changelog_bucket_order_and_skip_ci_filtering
     test_generate_changelog_writes_file_idempotently

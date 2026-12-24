@@ -26,8 +26,10 @@ major bump: it follows the commit's type, and a feat with that footer still
 takes the ordinary feature path.
 
 The latest-release lookup considers only valid release tags reachable from the
-workflow's current `HEAD` on main or master. Tags that exist only on unrelated
-branches do not affect the release sequence.
+workflow's current `HEAD` on main or master. A tag outside that history affects
+the release sequence only when it already holds the next version: `create-tag`
+then takes the next free patch number and names each skipped tag in a warning.
+It never moves or deletes the existing tag.
 
 ## README release pin
 
@@ -57,9 +59,10 @@ result as its own `docs: regenerate changelog [skip ci]` commit, created only
 when the file actually changed. It cannot be folded into the release commit:
 `create-tag` tags `HEAD`, so amending that commit would leave the tag pointing
 at an orphan. Because the changelog commit's parent carries the tag, the job
-still pushes branch and tag together in its single `git push`. Generation is
-idempotent, so a run whose changelog is already current produces no diff and
-therefore no commit.
+still pushes branch and tag together in its single `git push --atomic`. If main
+moved after the checkout, git rejects both, and the run for the newer commit
+releases the work. Generation is idempotent, so a run whose changelog is already
+current produces no diff and therefore no commit.
 
 ## Published binaries
 

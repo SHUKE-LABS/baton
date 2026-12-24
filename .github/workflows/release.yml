@@ -66,8 +66,9 @@ jobs:
           path: release-notes.md
           if-no-files-found: error
 
+      # Atomic, so a branch push rejected because main moved leaves no tag.
       - name: Push release commit and tag
-        run: git push origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/${{ steps.release.outputs.tag }}"
+        run: git push --atomic origin "HEAD:${GITHUB_REF_NAME}" "refs/tags/${{ steps.release.outputs.tag }}"
 
   build:
     needs: tag
