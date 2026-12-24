@@ -16,6 +16,8 @@
 //! - **deliver** — write a temp file, then `rename` it into `pending/<id>.json`.
 //! - **claim** — `rename(pending → claimed)`; the rename *is* the lock. A second
 //!   claimant racing for the same file loses with `ENOENT` and moves on.
+//!   Only a readable, well-formed file is claimed: malformed content goes
+//!   straight to `done/`, and a file that cannot be read waits in `pending/`.
 //! - **complete** — `rename(claimed → done)`; `done/` doubles as the dedup
 //!   ledger, so a redelivered id already in `done/` is dropped, not reprocessed.
 //!   Nothing prunes it on its own: the ledger is bounded only by an explicit
@@ -44,6 +46,8 @@
 //! overwrites its own not-yet-consumed reply rather than appending a second;
 //! consumers still correlate/dedup on `in_reply_to` / `conversation_id`.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -86,6 +90,9 @@ pub struct Mailbox {
     /// The cooperative-stop sentinel path (`<root>/serve.stop`), consumed by
     /// [`poll_stop`](Mailbox::poll_stop).
     stop: PathBuf,
+    /// Keys of `pending/` files the last scan could not read, so
+    /// [`claim_next`](Mailbox::claim_next) warns once per file, not per poll.
+    unreadable: RefCell<HashSet<String>>,
     /// The locked lockfile handle. Held only to keep the advisory lock alive;
     /// dropping the [`Mailbox`] closes it and releases the lock.
     _lock: File,
@@ -196,6 +203,7 @@ impl Mailbox {
             claimed,
             done,
             stop: root.join(STOP_FILE),
+            unreadable: RefCell::new(HashSet::new()),
             _lock: lock,
         })
     }
@@ -251,9 +259,14 @@ impl Mailbox {
     /// Claims the next available request, transitioning it `pending → claimed`.
     ///
     /// Returns `Ok(None)` when `pending/` holds nothing claimable. A redelivered
-    /// id already in `done/` is dropped (dedup). A claimed file that will not
-    /// parse is moved to `done/` and skipped with a warning, so one malformed
-    /// message cannot wedge the daemon.
+    /// id already in `done/` is dropped (dedup).
+    ///
+    /// Each file is read in `pending/` and renamed only once its fate is known,
+    /// so one bad file never wedges the messages behind it: malformed content
+    /// is moved to `done/` with a warning, while a file that cannot be *read*
+    /// stays in `pending/` for a later scan, warned about once. Reading before
+    /// the claim is safe because the single-instance lock excludes any other
+    /// claimant.
     ///
     /// Entries are visited in delivery order — ascending `(mtime, file name)` —
     /// not `read_dir`'s filesystem-defined order, so a handoff followed by a
@@ -279,49 +292,99 @@ impl Mailbox {
             a_mtime.cmp(b_mtime).then_with(|| a_path.cmp(b_path))
         });
 
+        let mut unreadable = self.unreadable.borrow_mut();
+        unreadable.retain(|key| {
+            candidates
+                .iter()
+                .any(|(_, path)| json_key(path).as_ref() == Some(key))
+        });
+
         for (_, path) in candidates {
             let Some(key) = json_key(&path) else { continue };
 
-            // Dedup: already answered ⇒ drop the redelivered duplicate.
-            if self.done.join(file_name(&key)).exists() {
+            // Dedup: already answered ⇒ drop the redelivered duplicate. An
+            // unreadable ledger is an error, not a "never answered".
+            let done_path = self.done.join(file_name(&key));
+            let already_done = done_path
+                .try_exists()
+                .map_err(|err| BatonError::Io(format!("could not check {done_path:?}: {err}")))?;
+            if already_done {
                 let _ = fs::remove_file(&path);
                 continue;
             }
 
-            let claimed_path = self.claimed.join(file_name(&key));
-            match fs::rename(&path, &claimed_path) {
-                Ok(()) => match read_envelope(&claimed_path) {
-                    Ok(request) => {
-                        // Stamp the claim time onto the file so `status`'s
-                        // informational fields (`claim_age_ms`/`overdue`) measure
-                        // from *when it was claimed*, not when it was delivered —
-                        // `rename(2)` preserves the delivery mtime, so a message
-                        // that waited in `pending/` would otherwise look older
-                        // than the run that claimed it. Best-effort: a failed
-                        // stamp only costs age precision, never the claim.
-                        stamp_claim_time(&claimed_path);
-                        return Ok(Some(Claimed { key, request }));
+            let request = match read_envelope(&path) {
+                Ok(request) => request,
+                Err(BatonError::Io(_)) if matches!(path.try_exists(), Ok(false)) => continue,
+                Err(err @ BatonError::Io(_)) => {
+                    if unreadable.insert(key.clone()) {
+                        eprintln!(
+                            "warning: leaving unreadable mailbox message {key:?} in pending: {err}"
+                        );
                     }
-                    Err(err) => {
-                        eprintln!("warning: dropping unparseable mailbox message {key:?}: {err}");
-                        let _ = fs::rename(&claimed_path, self.done.join(file_name(&key)));
-                        continue;
-                    }
-                },
-                // Lost the claim race (another pass took it) — move on.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(BatonError::Io(format!("could not claim {path:?}: {err}")));
+                    continue;
                 }
+                Err(err) => {
+                    if self.take_pending(&path, &done_path)? {
+                        eprintln!("warning: dropping unparseable mailbox message {key:?}: {err}");
+                    }
+                    continue;
+                }
+            };
+            unreadable.remove(&key);
+
+            let claimed_path = self.claimed.join(file_name(&key));
+            if self.take_pending(&path, &claimed_path)? {
+                // Stamp the claim time onto the file so `status`'s
+                // informational fields (`claim_age_ms`/`overdue`) measure
+                // from *when it was claimed*, not when it was delivered —
+                // `rename(2)` preserves the delivery mtime, so a message
+                // that waited in `pending/` would otherwise look older
+                // than the run that claimed it. Best-effort: a failed
+                // stamp only costs age precision, never the claim.
+                stamp_claim_time(&claimed_path);
+                return Ok(Some(Claimed { key, request }));
             }
         }
         Ok(None)
     }
 
+    /// Renames a `pending/` file to `dest`, returning `false` when the file
+    /// vanished first. A `NotFound` caused by a missing mailbox directory is an
+    /// error: skipping it would leave a daemon alive that can claim nothing.
+    fn take_pending(&self, path: &Path, dest: &Path) -> Result<bool> {
+        match fs::rename(path, dest) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !self.is_gone() => Ok(false),
+            Err(err) => Err(BatonError::Io(format!(
+                "could not move {path:?} to {dest:?}: {err}"
+            ))),
+        }
+    }
+
+    /// Whether a state directory no longer exists. A running daemon never
+    /// recreates one, so an error with the mailbox gone cannot be retried away.
+    pub(crate) fn is_gone(&self) -> bool {
+        [&self.pending, &self.claimed, &self.done]
+            .into_iter()
+            .any(|dir| matches!(dir.try_exists(), Ok(false)))
+    }
+
+    /// Whether `key`'s claimed file alone is missing, so completing it can
+    /// never succeed while the mailbox itself is intact.
+    pub(crate) fn claim_lost(&self, key: &str) -> bool {
+        !self.is_gone() && matches!(self.claimed.join(file_name(key)).try_exists(), Ok(false))
+    }
+
     /// Completes a claimed message, transitioning it `claimed → done`.
     pub fn complete(&self, claimed: Claimed) -> Result<()> {
-        let from = self.claimed.join(file_name(&claimed.key));
-        let to = self.done.join(file_name(&claimed.key));
+        self.complete_key(&claimed.key)
+    }
+
+    /// [`complete`](Self::complete) by key, so a failed attempt can be repeated.
+    pub(crate) fn complete_key(&self, key: &str) -> Result<()> {
+        let from = self.claimed.join(file_name(key));
+        let to = self.done.join(file_name(key));
         fs::rename(&from, &to)
             .map_err(|err| BatonError::Io(format!("could not complete {from:?} to {to:?}: {err}")))
     }
@@ -823,10 +886,15 @@ fn serialize(envelope: &MessageEnvelope) -> Result<String> {
         .map_err(|err| BatonError::Io(format!("could not serialize envelope: {err}")))
 }
 
-/// Reads and parses one envelope file.
+/// Reads and parses one envelope file. Bad content — malformed JSON or invalid
+/// UTF-8 — is a [`BatonError::Decode`]; a failed read is a [`BatonError::Io`].
 fn read_envelope(path: &Path) -> Result<MessageEnvelope> {
-    let data = fs::read_to_string(path)
-        .map_err(|err| BatonError::Io(format!("could not read {path:?}: {err}")))?;
+    let data = fs::read_to_string(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::InvalidData => {
+            BatonError::Decode(format!("malformed envelope in {path:?}: {err}"))
+        }
+        _ => BatonError::Io(format!("could not read {path:?}: {err}")),
+    })?;
     serde_json::from_str(&data)
         .map_err(|err| BatonError::Decode(format!("malformed envelope in {path:?}: {err}")))
 }
@@ -886,13 +954,16 @@ pub(crate) fn is_safe_key(key: &str) -> bool {
 pub(crate) fn atomic_write(dir: &Path, final_name: &str, contents: &str) -> Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{final_name}.{}.{seq}.tmp", process_scope_id()));
-    {
-        let mut file = create_tmp_file(dir, &tmp)?;
-        file.write_all(contents.as_bytes())
-            .map_err(|err| BatonError::Io(format!("could not write {tmp:?}: {err}")))?;
-        file.flush()
-            .map_err(|err| BatonError::Io(format!("could not flush {tmp:?}: {err}")))?;
-    }
+    let mut file = create_tmp_file(dir, &tmp)?;
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.flush());
+    drop(file);
+    written.map_err(|err| {
+        // A caller may retry on a full disk; do not leave a file per attempt.
+        let _ = fs::remove_file(&tmp);
+        BatonError::Io(format!("could not write {tmp:?}: {err}"))
+    })?;
     let dest = dir.join(final_name);
     fs::rename(&tmp, &dest).map_err(|err| {
         let _ = fs::remove_file(&tmp);
@@ -1329,6 +1400,63 @@ mod tests {
             mailbox.claim_next().expect("claim").is_none(),
             "nothing left after both claimed"
         );
+    }
+
+    /// Malformed JSON and invalid UTF-8 are content errors: both are retired to
+    /// `done/` and the message behind them is claimed.
+    #[test]
+    fn claim_next_retires_bad_content_to_done() {
+        let dir = TempDir::new("bad-content");
+        let mailbox = Mailbox::open(&dir.path).expect("open");
+        fs::write(mailbox.pending.join("bad-json.json"), "{ nope").expect("write");
+        fs::write(mailbox.pending.join("bad-utf8.json"), [0xff, 0xfe]).expect("write");
+        mailbox.deliver(&request("m-ok")).expect("deliver");
+
+        let claimed = mailbox.claim_next().expect("claim").expect("some");
+        assert_eq!(claimed.key, "m-ok");
+        assert!(mailbox.claim_next().expect("claim").is_none());
+        assert!(mailbox.done.join("bad-json.json").exists());
+        assert!(mailbox.done.join("bad-utf8.json").exists());
+        assert_eq!(count_files(&mailbox.pending), 0);
+    }
+
+    /// A file that cannot be read stays in `pending/` without blocking the
+    /// message behind it, and is claimed once readable. A directory stands in
+    /// for the unreadable file: reading it fails on every platform and as root.
+    #[test]
+    fn claim_next_leaves_unreadable_file_pending() {
+        let dir = TempDir::new("unreadable");
+        let mailbox = Mailbox::open(&dir.path).expect("open");
+        let blocked = mailbox.pending.join("m-blocked.json");
+        fs::create_dir(&blocked).expect("block");
+        mailbox.deliver(&request("m-ok")).expect("deliver");
+
+        let claimed = mailbox.claim_next().expect("claim").expect("some");
+        assert_eq!(claimed.key, "m-ok");
+        assert!(mailbox.claim_next().expect("claim").is_none());
+        assert!(blocked.exists(), "left in pending");
+        assert_eq!(count_files(&mailbox.done), 0);
+        assert!(mailbox.unreadable.borrow().contains("m-blocked"));
+
+        fs::remove_dir(&blocked).expect("unblock");
+        mailbox.deliver(&request("m-blocked")).expect("deliver");
+        let claimed = mailbox.claim_next().expect("claim").expect("some");
+        assert_eq!(claimed.key, "m-blocked");
+        assert!(mailbox.unreadable.borrow().is_empty());
+    }
+
+    /// An inbox deleted and then recreated by a sender has no `claimed/`: the
+    /// claim must fail rather than be skipped as a lost race forever.
+    #[test]
+    fn claim_next_errors_when_claimed_dir_is_gone() {
+        let dir = TempDir::new("claimed-gone");
+        let mailbox = Mailbox::open(&dir.path).expect("open");
+        mailbox.deliver(&request("m-1")).expect("deliver");
+        fs::remove_dir(&mailbox.claimed).expect("remove claimed");
+
+        assert!(mailbox.claim_next().is_err());
+        assert!(mailbox.is_gone());
+        assert_eq!(count_files(&mailbox.pending), 1, "message kept");
     }
 
     /// `reclaim_stale` returns an abandoned `claimed/` message to `pending/`.

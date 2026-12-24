@@ -120,7 +120,9 @@ answer them with **one** invocation:
   to arrive: if fewer than `n` are pending it runs with what it has rather
   than blocking for a full batch. `--stop` is observed **between** batches,
   never while a batch is being filled or answered — the same "never mid-run"
-  guarantee `--agent-timeout-ms` already gives a single message.
+  guarantee `--agent-timeout-ms` already gives a single message. It is also
+  observed while `serve` backs off from a
+  [mailbox I/O error](mailbox.md#mailbox-io-errors).
 - `--agent-input body|batch-json` (requires `--agent-cmd`) — the child's
   stdin shape:
   - `body` (default) — the raw message body, exactly as today. Only valid

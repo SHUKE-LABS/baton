@@ -171,6 +171,28 @@ call and may emit a **second** response envelope. Consumers must therefore
 correlate/dedup on `in_reply_to` / `conversation_id`. Keyed outbox writes shrink
 the common (unconsumed) case to a single file; they do not make it exactly-once.
 
+### Mailbox I/O errors
+
+A failed read, write or rename in the mailbox or outbox does not end a resident
+`serve`:
+
+- **Unreadable envelope** — a pending file that cannot be read stays in
+  `pending/` and is tried again on every poll, with one warning per file. The
+  messages behind it are answered meanwhile. Malformed JSON and invalid UTF-8
+  are not read errors: they are moved to `done/` with a warning.
+- **Any other mailbox operation** — the failed step alone (stop check, claim,
+  reply delivery or completion) is retried after 100 ms, doubling up to 30 s.
+  The computed reply is kept in memory: the agent does not run again, and a
+  delivered reply is not delivered again. The first failure and the recovery are
+  logged. While a step is being retried, no other message is answered.
+- **Unrecoverable** — if the inbox directory, or its `pending/`, `claimed/` or
+  `done/`, is gone, `serve` exits non-zero. If only the claimed file is gone,
+  `serve` warns and continues.
+
+`serve --once` does not retry. It leaves an unreadable envelope in `pending/` and
+still exits `0`; any other mailbox error exits non-zero. Errors during startup
+also exit non-zero.
+
 ### Shutdown (cooperative graceful stop)
 
 A raw `SIGTERM`/`SIGKILL` mid-answer is *safe for delivery* — the message is
@@ -190,6 +212,12 @@ lock: if no daemon holds the lock it writes nothing (so a stale sentinel can
 never kill a later fresh `serve`) and reports that nothing is running — still
 exiting `0`, since a cooperative stop is idempotent. Wire it as systemd
 `ExecStop=baton serve --stop --inbox <dir>`.
+
+A stop is also observed while `serve` is backing off from a
+[mailbox I/O error](#mailbox-io-errors). It then exits `0` and leaves the message
+in `claimed/`; the in-memory reply is lost, so the next start runs the agent for
+it again. That includes a message whose reply was delivered but whose move to
+`done/` was still failing.
 
 `--stop` is the **only** graceful path: `serve` installs no signal handler and
 does not react to a raw `SIGTERM` (Option A semantics — the crash-safe FSM,
