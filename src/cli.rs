@@ -8595,7 +8595,7 @@ mod tests {
             "sh",
             [
                 "-c",
-                "read -r body; [ \"$body\" = hang ] && exec sleep 10; echo \"answered $body\"",
+                "read -r body; [ \"$body\" = hang ] && exec sleep 60; echo \"answered $body\"",
             ],
             std::iter::empty::<(String, String)>(),
             &root.path,
@@ -8629,8 +8629,10 @@ mod tests {
             true,
         )
         .expect("drain");
-        // Two turns and one bounded kill, with room for a loaded machine.
-        assert!(started.elapsed() < READ_TIMEOUT * 2 + Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        // About 4 s of work, but each spawn can wait seconds for the test-only
+        // fork lock. The limit only has to stay below the agent's `sleep`.
+        assert!(elapsed < Duration::from_secs(30), "too slow: {elapsed:?}");
         assert!(matches!(drained, Drain::Drained(2)));
 
         let reply = |id: &str| -> MessageEnvelope {
