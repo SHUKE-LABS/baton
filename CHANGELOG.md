@@ -10,7 +10,7 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.22.2 … v0.21.10 (2026-12-24)
+## v0.22.3 … v0.21.10 (2026-12-24)
 
 ### Features
 - feat(pick): label, tail and message sessions that have no role (#431) (#447)
@@ -27,6 +27,7 @@ _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
 ### Other Changes
 - test(service): wait for process state in four racy tests (#433) (#449)
+- test(participant): allow slow process start before two timeouts (#437) (#450)
 
 ## v0.21.9 … v0.21.7 (2026-12-20)
 
