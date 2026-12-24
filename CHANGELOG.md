@@ -10,7 +10,7 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.22.0 … v0.21.10 (2026-12-24)
+## v0.22.1 … v0.21.10 (2026-12-24)
 
 ### Features
 - feat(pick): label, tail and message sessions that have no role (#431) (#447)
@@ -23,6 +23,9 @@ _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 - fix(ci): run macOS jobs on the organization's own Macs (#443) (#444)
 - fix(pick): draw each line at column 0 within the terminal width (#429) (#441)
 - fix(pick): refresh every 5 s so a dead session shows as failed (#430) (#446)
+
+### Other Changes
+- test(service): wait for process state in four racy tests (#433) (#449)
 
 ## v0.21.9 … v0.21.7 (2026-12-20)
 
