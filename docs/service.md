@@ -398,6 +398,8 @@ disappears between the directory listing and its `stat` read does not make the
 scan incomplete: a pid that no longer exists cannot be a live member, so it is
 skipped, and unrelated host process churn therefore cannot force every scan to
 `unresolved`. An entry that is present but unreadable or unparseable still
+reports `unresolved`. In a `ps` scan, the state of a process in another group
+does not matter; an unknown state of a group member, or a malformed line, still
 reports `unresolved`. A PID-reuse or missing zombie identity never authorizes
 a process-group probe.
 
