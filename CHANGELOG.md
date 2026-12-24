@@ -10,11 +10,12 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.21.11 … v0.21.10 (2026-12-24)
+## v0.21.12 … v0.21.10 (2026-12-24)
 
 ### Fixes
 - fix(serve): end an agent turn on process exit, not pipe EOF (#426) (#432)
 - fix(serve): retry mailbox I/O errors instead of losing the message or exiting (#427) (#434)
+- fix(release): build the arm64 macOS binary on the organization's own runner (#435) (#436)
 
 ## v0.21.9 … v0.21.7 (2026-12-20)
 
