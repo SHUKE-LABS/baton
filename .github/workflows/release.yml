@@ -88,7 +88,11 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
-          - runner: macos-latest
+          # The organization's own Mac: GitHub can leave an arm64 macOS job
+          # queued until it gives up, and publish needs every row. This
+          # repository is public, so no job that a pull_request can start may
+          # use this runner. It is persistent and has no gh or jq.
+          - runner: [self-hosted, macOS, ARM64]
             target: aarch64-apple-darwin
             archive: tar.gz
           - runner: windows-latest
@@ -129,6 +133,9 @@ jobs:
       - name: Archive Unix binary
         if: ${{ matrix.archive == 'tar.gz' }}
         shell: bash
+        env:
+          # Keeps macOS tar from storing extended attributes as a ._baton entry.
+          COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"

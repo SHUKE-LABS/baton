@@ -64,7 +64,9 @@ therefore no commit.
 ## Published binaries
 
 The same workflow run builds and publishes a GitHub Release after the tag job
-finishes. The build matrix uses native GitHub-hosted runners for these targets:
+finishes. The build matrix uses a native runner for each of these targets. The
+`aarch64-apple-darwin` runner is the organization's own Mac; the others are
+GitHub-hosted:
 
     x86_64-unknown-linux-gnu
     aarch64-unknown-linux-gnu
