@@ -103,20 +103,32 @@ The same `publish` job also publishes six npm packages per release:
 `@shukelabs/baton-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`
 and `-win32-x64`. Each is packed with `npm pack` into `npm-tarballs/`, checked
 against `npm-SHA256SUMS` (published alongside `SHA256SUMS`), and published
-with `npm publish "./npm-tarballs/<tarball>"`. The `./` prefix is required: a
+with `npm publish "./npm-tarballs/<tarball>"` by
+`scripts/release.sh publish-npm-packages`. The `./` prefix is required: a
 bare `<dir>/<file>` path (no `./` or other unambiguous prefix) is parsed by
 npm as GitHub shorthand rather than a local file, which fails the publish
 before it ever reaches the registry. `tests/release_test.sh` guards this
-contract directly against the workflow file.
+contract directly against the script.
+
+npm accepts a publish before it serves the version, and it makes packages
+visible in any order. The step therefore publishes the five platform packages,
+waits until the registry returns 200 for each of them, and only then publishes
+the root. After 30 minutes it fails, names the missing packages, and leaves the
+root unpublished. To finish such a release, use "Re-run failed jobs" on that
+run: packages that npm already serves are skipped. On a rerun, a failed
+`npm publish` can mean that npm accepted the version earlier, so the step waits
+for the registry to serve it and fails at the same limit if it does not.
 
 ## Backfilling an existing tag
 
 If a release is tagged but a later step (npm publish, the GitHub Release)
-fails or is skipped, don't re-run `release.yml` — it only tags whatever is
-currently at `HEAD` and cannot retarget a past tag. Instead add a temporary
-`workflow_dispatch` workflow (`backfill-<tag>.yml`) that reuses `release.yml`'s
-build/publish steps against the existing tag, dispatch it, verify the
-packages and release, then remove the temporary workflow in a follow-up PR.
+fails or is skipped, first re-run the failed jobs of that run while its build
+artifacts exist. If that cannot finish it, don't start a new `release.yml` run:
+it only tags whatever is currently at `HEAD` and cannot retarget a past tag.
+Instead add a temporary `workflow_dispatch` workflow (`backfill-<tag>.yml`) that
+reuses `release.yml`'s build/publish steps against the existing tag, dispatch
+it, verify the packages and release, then remove the temporary workflow in a
+follow-up PR.
 This was done for `v0.5.1`.
 
 ## Baseline and no-retag boundary

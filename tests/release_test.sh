@@ -285,22 +285,29 @@ test_npm_pack_checksums() (
 
 test_npm_publish_path_is_unambiguous() (
     set -euo pipefail
-    local workflow publish_line repo version tarball path_expr broken_path_expr status output
+    local workflow script publish_line repo version tarball path_expr broken_path_expr status output
+    local tarball_dir="npm-tarballs"
 
     workflow="${ROOT}/.github/workflows/release.yml"
+    script="${ROOT}/scripts/release.sh"
     if grep -qE 'NPM_TOKEN|NODE_AUTH_TOKEN' "${workflow}"; then
         fail "release.yml must not reference npm token authentication"
     fi
+    grep -qF "publish-npm-packages \"\${RELEASE_TAG#v}\" ${tarball_dir}" "${workflow}" || \
+        fail "release.yml must publish through release.sh from ${tarball_dir}"
+    if grep -qF 'npm publish' "${workflow}"; then
+        fail "release.yml must not call npm publish itself"
+    fi
     assert_eq "1" \
-        "$(grep -c 'npm publish --access public --ignore-scripts' "${workflow}")" \
-        "exactly one npm publish invocation in release.yml"
+        "$(grep -c 'npm publish --access public --ignore-scripts' "${script}")" \
+        "exactly one npm publish invocation in release.sh"
 
-    publish_line="$(grep 'npm publish --access public --ignore-scripts' "${workflow}")"
+    publish_line="$(grep 'npm publish --access public --ignore-scripts' "${script}")"
     path_expr="${publish_line#*--ignore-scripts }"
     path_expr="${path_expr%%;*}"
     read -r path_expr <<<"${path_expr}"
-    assert_eq '"./npm-tarballs/${tarball}"' "${path_expr}" \
-        "release.yml publishes an unambiguous local path"
+    assert_eq '"./${tarball_dir}/${tarball}"' "${path_expr}" \
+        "release.sh publishes an unambiguous local path"
     broken_path_expr="$(printf '%s' "${path_expr}" | sed 's#^"\./#"#')"
 
     # npm resolves a publish/pack argument through the same shorthand-detection
@@ -310,7 +317,7 @@ test_npm_publish_path_is_unambiguous() (
     # GitHub shorthand (repo "npm-tarballs", file "<tarball>") and npm tries a
     # `git ls-remote` instead of reading the local file. This keeps the test
     # fast, offline, and portable (no `timeout`/mock registry needed) while
-    # still executing release.yml's real path expression, not a rewritten copy.
+    # still executing release.sh's real path expression, not a rewritten copy.
     repo="$(mktemp -d)"
     trap 'rm -rf "${repo}"' EXIT
     version="0.4.25"
@@ -324,10 +331,10 @@ test_npm_publish_path_is_unambiguous() (
 
     output="$(cd "${repo}" && eval "GIT_SSH_COMMAND=false npm pack --dry-run --ignore-scripts ${path_expr}" 2>&1)" || true
     if grep -qF 'ls-remote' <<<"${output}"; then
-        fail "release.yml's real path expression must not be parsed as GitHub shorthand: ${output}"
+        fail "release.sh's real path expression must not be parsed as GitHub shorthand: ${output}"
     fi
     if grep -qF 'ENOENT' <<<"${output}"; then
-        fail "release.yml's real path expression must resolve to the real fixture tarball: ${output}"
+        fail "release.sh's real path expression must resolve to the real fixture tarball: ${output}"
     fi
 
     status=0
@@ -336,6 +343,203 @@ test_npm_publish_path_is_unambiguous() (
         "negative control: dropping the ./ prefix still reproduces the git-shorthand failure"
     grep -qF 'ls-remote' <<<"${output}" || \
         fail "negative control must show the ls-remote shorthand signature: ${output}"
+)
+
+# A fake registry and an npm stub that share one event log. Each file in
+# <repo>/plan configures a package: a number is how many 404s it answers after
+# npm accepted it, "never" keeps it at 404, "error" always answers 500, and
+# "reject" makes the stub refuse the publish. No file means 0. A file in
+# <repo>/accepted marks a version npm already accepted; like npm, the stub
+# refuses to publish it again.
+start_fake_npm() {
+    local repo="${1}" package waited=0
+
+    mkdir -p "${repo}/plan" "${repo}/accepted" "${repo}/bin" "${repo}/npm-tarballs"
+    : >"${repo}/events"
+    for package in "${NPM_PLATFORMS[@]}" baton; do
+        : >"${repo}/npm-tarballs/shukelabs-${package}-1.2.3.tgz"
+    done
+
+    cat >"${repo}/bin/npm" <<'STUB'
+#!/usr/bin/env bash
+for tarball in "$@"; do :; done
+package="${tarball##*/shukelabs-}"
+package="${package%-1.2.3.tgz}"
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ ! -f "${tarball}" || -e "${root}/accepted/${package}" ]] || \
+    grep -qs reject "${root}/plan/${package}"; then
+    echo "refused ${package}" >>"${root}/events"
+    exit 1
+fi
+: >"${root}/accepted/${package}"
+echo "publish ${package}" >>"${root}/events"
+STUB
+    chmod +x "${repo}/bin/npm"
+
+    cat >"${repo}/registry.js" <<'NODE'
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const root = process.argv[2];
+const notFoundCount = {};
+const server = http.createServer((request, response) => {
+  const match = /^\/@shukelabs\/([^/]+)\/1\.2\.3$/.exec(request.url);
+  let status = 404;
+  if (match) {
+    const name = match[1];
+    const planPath = path.join(root, 'plan', name);
+    const plan = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8').trim() : '0';
+    if (plan === 'error') {
+      status = 500;
+    } else if (plan !== 'never' && fs.existsSync(path.join(root, 'accepted', name))) {
+      notFoundCount[name] = (notFoundCount[name] || 0) + 1;
+      if (notFoundCount[name] > (Number(plan) || 0)) status = 200;
+    }
+    fs.appendFileSync(path.join(root, 'events'), `${status} ${name}\n`);
+  }
+  response.writeHead(status);
+  response.end();
+});
+server.listen(0, '127.0.0.1', () => {
+  fs.writeFileSync(path.join(root, 'port.tmp'), String(server.address().port));
+  fs.renameSync(path.join(root, 'port.tmp'), path.join(root, 'port'));
+});
+setTimeout(() => process.exit(1), 120000);
+NODE
+    node "${repo}/registry.js" "${repo}" >/dev/null 2>&1 &
+    FAKE_NPM_PID="$!"
+    while [[ ! -s "${repo}/port" ]]; do
+        (( waited < 150 )) || fail "fake registry did not start"
+        waited=$(( waited + 1 ))
+        sleep 0.1
+    done
+}
+
+stop_fake_npm() {
+    kill "${FAKE_NPM_PID}" 2>/dev/null || true
+    wait "${FAKE_NPM_PID}" 2>/dev/null || true
+    rm -rf "${1}"
+}
+
+# Run the publish command against the fake; output goes to <repo>/output.
+run_fake_npm_publish() {
+    local repo="${1}" attempt="${2}" limit="${3}"
+
+    (cd "${repo}" && PATH="${repo}/bin:${PATH}" \
+        GITHUB_RUN_ATTEMPT="${attempt}" \
+        BATON_NPM_REGISTRY="http://127.0.0.1:$(cat "${repo}/port")" \
+        BATON_NPM_POLL_INTERVAL=0.1 BATON_NPM_WAIT_LIMIT="${limit}" \
+        NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 \
+        bash "${ROOT}/scripts/release.sh" publish-npm-packages 1.2.3 npm-tarballs) \
+        >"${repo}/output" 2>&1
+}
+
+fake_npm_event_count() {
+    grep -cxF -- "${2}" "${1}/events" || true
+}
+
+NPM_PLATFORMS=(baton-linux-x64 baton-linux-arm64 baton-darwin-x64 baton-darwin-arm64 baton-win32-x64)
+
+test_npm_publish_root_waits_for_every_platform() (
+    set -euo pipefail
+    local repo package before
+    repo="$(mktemp -d)"
+    start_fake_npm "${repo}"
+    trap 'stop_fake_npm "${repo}"' EXIT
+    echo 3 >"${repo}/plan/baton-darwin-arm64"
+    echo 1 >"${repo}/plan/baton-linux-x64"
+
+    run_fake_npm_publish "${repo}" 1 30 || fail "publish failed: $(cat "${repo}/output")"
+    assert_eq "1" "$(fake_npm_event_count "${repo}" 'publish baton')" "root published once"
+    before="$(sed '/^publish baton$/,$d' "${repo}/events")"
+    grep -qxF '404 baton-darwin-arm64' <<<"${before#*publish baton-win32-x64}" || \
+        fail "the registry must answer 404 during the wait"
+    for package in "${NPM_PLATFORMS[@]}"; do
+        grep -qxF "200 ${package}" <<<"${before}" || \
+            fail "root published before npm served ${package}"
+    done
+)
+
+test_npm_publish_stops_at_the_limit() (
+    set -euo pipefail
+    local repo status=0
+    repo="$(mktemp -d)"
+    start_fake_npm "${repo}"
+    trap 'stop_fake_npm "${repo}"' EXIT
+    echo never >"${repo}/plan/baton-win32-x64"
+
+    run_fake_npm_publish "${repo}" 1 1 || status="$?"
+    assert_rc_nonzero "${status}"
+    assert_eq "::error::npm does not serve these packages at 1.2.3 within the limit: @shukelabs/baton-win32-x64" \
+        "$(grep '^::error::' "${repo}/output")" "only the missing package is named"
+    assert_eq "0" "$(fake_npm_event_count "${repo}" 'publish baton')" "root not published"
+)
+
+test_npm_publish_rerun_finishes_a_partial_publish() (
+    set -euo pipefail
+    local repo
+    repo="$(mktemp -d)"
+    start_fake_npm "${repo}"
+    trap 'stop_fake_npm "${repo}"' EXIT
+    : >"${repo}/accepted/baton-linux-x64"
+    : >"${repo}/accepted/baton-darwin-x64"
+    # Accepted by the earlier attempt, but not served until after the publish.
+    : >"${repo}/accepted/baton-linux-arm64"
+    echo 2 >"${repo}/plan/baton-linux-arm64"
+
+    run_fake_npm_publish "${repo}" 2 30 || fail "rerun failed: $(cat "${repo}/output")"
+    assert_eq "refused baton-linux-arm64
+publish baton-darwin-arm64
+publish baton-win32-x64
+publish baton" "$(grep -E '^(publish|refused) ' "${repo}/events")" \
+        "rerun publishes only what npm does not serve"
+    grep -qxF '200 baton-linux-arm64' <<<"$(sed '/^publish baton$/,$d' "${repo}/events")" || \
+        fail "root published before npm served the package accepted earlier"
+)
+
+test_npm_publish_rerun_accepts_a_root_published_earlier() (
+    set -euo pipefail
+    local repo package
+    repo="$(mktemp -d)"
+    start_fake_npm "${repo}"
+    trap 'stop_fake_npm "${repo}"' EXIT
+    for package in "${NPM_PLATFORMS[@]}" baton; do
+        : >"${repo}/accepted/${package}"
+    done
+    echo 2 >"${repo}/plan/baton"
+
+    run_fake_npm_publish "${repo}" 2 30 || fail "rerun failed: $(cat "${repo}/output")"
+    assert_eq "refused baton" "$(grep -E '^(publish|refused) ' "${repo}/events")" \
+        "only the unserved root is tried"
+    assert_eq "200 baton" "$(tail -n1 "${repo}/events")" "the registry confirms the root"
+)
+
+test_npm_publish_failures_are_not_success() (
+    set -euo pipefail
+    local repo case_name attempt limit package plan message status
+    # A first attempt fails at once; its long limit would show up as a hang.
+    while IFS='|' read -r case_name attempt limit package plan message; do
+        status=0
+        repo="$(mktemp -d)"
+        start_fake_npm "${repo}"
+        trap 'stop_fake_npm "${repo}"' EXIT
+        echo "${plan}" >"${repo}/plan/${package}"
+        run_fake_npm_publish "${repo}" "${attempt}" "${limit}" || status="$?"
+        (( status != 0 )) || fail "${case_name}: expected a non-zero status"
+        grep '^::error::' "${repo}/output" | grep -F "${message}" | \
+            grep -qE "@shukelabs/${package}(@|\$)" || \
+            fail "${case_name}: unexpected output: $(cat "${repo}/output")"
+        assert_eq "0" "$(fake_npm_event_count "${repo}" 'publish baton')" \
+            "${case_name}: root not published"
+        stop_fake_npm "${repo}"
+        trap - EXIT
+    done <<'CASES'
+first attempt, platform refused|1|600|baton-linux-x64|reject|npm publish failed
+first attempt, root refused|1|600|baton|reject|npm publish failed
+rerun, platform refused|2|1|baton-linux-x64|reject|within the limit
+rerun, root refused|2|1|baton|reject|within the limit
+registry error|1|600|baton-linux-x64|error|could not determine
+CASES
 )
 
 test_npm_install_verb() (
@@ -1053,6 +1257,11 @@ tests=(
     test_npm_platform_matrix_and_staging
     test_npm_pack_checksums
     test_npm_publish_path_is_unambiguous
+    test_npm_publish_root_waits_for_every_platform
+    test_npm_publish_stops_at_the_limit
+    test_npm_publish_rerun_finishes_a_partial_publish
+    test_npm_publish_rerun_accepts_a_root_published_earlier
+    test_npm_publish_failures_are_not_success
     test_npm_install_verb
     test_npm_install_hint
     test_release_docs_consistency_and_stale_detection
