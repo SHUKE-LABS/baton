@@ -39,8 +39,22 @@ fn wait_for_service(control: &str) {
     panic!("Windows baton service did not acquire its control lock");
 }
 
-/// Numbers diagnostics directories and supervisor stderr files.
-static DIAGNOSTICS_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Numbers temporary paths and supervisor stderr files.
+static NAME_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// A temporary path that no other call returns. The clock alone does not
+/// ensure that: tests that start together can read the same time.
+fn fresh_temp_path(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before epoch")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "{name}-{}-{nanos}-{}",
+        std::process::id(),
+        NAME_SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
 
 /// Which test used which service root, and when: `(root, event)` in order.
 static ROOT_EVENTS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
@@ -76,7 +90,7 @@ impl ServiceGuard {
     /// A `baton service run` command on this guard's control directory, with
     /// its stderr captured in a file of its own.
     fn supervisor(&self) -> Command {
-        let sequence = DIAGNOSTICS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sequence = NAME_SEQ.fetch_add(1, Ordering::Relaxed);
         let stderr = self
             .diagnostics
             .join(format!("supervisor-{sequence:04}.stderr"));
@@ -262,22 +276,12 @@ fn start_service() -> ServiceGuard {
 }
 
 fn start_service_with_env(environment: Option<(&str, &PathBuf)>) -> ServiceGuard {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock before epoch")
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "baton-windows-service-{}-{nanos}",
-        std::process::id()
-    ));
+    let root = fresh_temp_path("baton-windows-service");
     let control = root.join("control");
-    fs::create_dir_all(&root).expect("create Windows service test root");
+    // Fails if the directory exists, so two tests can never share a root.
+    fs::create_dir(&root).expect("create Windows service test root");
     note_root_event(&root, "service starts");
-    let diagnostics = std::env::temp_dir().join(format!(
-        "baton-windows-service-diagnostics-{}-{nanos}-{}",
-        std::process::id(),
-        DIAGNOSTICS_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    let diagnostics = fresh_temp_path("baton-windows-service-diagnostics");
     fs::create_dir(&diagnostics).expect("create Windows service diagnostics directory");
     let mut guard = ServiceGuard {
         root,
@@ -1062,14 +1066,7 @@ fn windows_task_failed_direct_child_with_surviving_descendant_keeps_exit_code() 
 /// the unadmitted record instead of rehydrating it.
 #[test]
 fn windows_task_start_rolls_back_prepared_record_after_supervisor_loss() {
-    let admission_barrier = std::env::temp_dir().join(format!(
-        "baton-windows-task-admission-{}-{}.barrier",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock before epoch")
-            .as_nanos()
-    ));
+    let admission_barrier = fresh_temp_path("baton-windows-task-admission");
     fs::write(&admission_barrier, "hold").expect("create admission barrier");
     let mut guard = start_service_with_env(Some((
         "BATON_TEST_TASK_ADMISSION_BARRIER",
@@ -1372,14 +1369,7 @@ fn windows_task_start_reconcile_keeps_rollback_marker_until_cleanup() {
 /// without spawning a second task.
 #[test]
 fn windows_task_start_response_write_failure_retries_committed_record() {
-    let failure_marker = std::env::temp_dir().join(format!(
-        "baton-windows-response-failure-{}-{}.marker",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock before epoch")
-            .as_nanos()
-    ));
+    let failure_marker = fresh_temp_path("baton-windows-response-failure");
     fs::write(&failure_marker, "fail once").expect("create response failure marker");
     let mut guard = start_service_with_env(Some((
         "BATON_TEST_TASK_START_RESPONSE_WRITE_FAILURE",
