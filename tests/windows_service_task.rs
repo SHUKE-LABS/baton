@@ -1283,6 +1283,14 @@ fn windows_task_start_reconcile_keeps_rollback_marker_until_cleanup() {
         "delivered_milestones": 0
     });
 
+    // Stopped before the files are written: a running supervisor would
+    // answer the request itself and consume the rollback marker.
+    let mut old_run = guard.run.take().expect("initial service supervisor");
+    old_run
+        .kill()
+        .expect("stop initial service before barrier run");
+    let _ = old_run.wait();
+
     fs::create_dir_all(guard.control.join("task-requests")).expect("create task requests");
     fs::create_dir_all(guard.control.join("task-processing")).expect("create task processing");
     fs::create_dir_all(guard.control.join("task-start-rollback")).expect("create rollback markers");
@@ -1294,12 +1302,6 @@ fn windows_task_start_reconcile_keeps_rollback_marker_until_cleanup() {
     fs::write(&task_record_file, serde_json::to_vec(&task_record).unwrap())
         .expect("write task record");
     fs::write(&barrier, b"hold").expect("create rollback barrier");
-
-    let mut old_run = guard.run.take().expect("initial service supervisor");
-    old_run
-        .kill()
-        .expect("stop initial service before barrier run");
-    let _ = old_run.wait();
 
     let mut run = guard.supervisor();
     run.env("BATON_TEST_TASK_ROLLBACK_RECONCILE_BARRIER", &barrier);
