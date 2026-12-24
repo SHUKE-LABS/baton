@@ -960,12 +960,15 @@ release_create_tag() {
     subject="$(release_head_subject)"
     bump_kind="$(release_bump_kind_for_subject "${subject}")"
     next_tag="$(release_next_tag "${latest_tag}" "${bump_kind}")"
-    version="${next_tag#v}"
 
-    if git rev-parse --verify --quiet "refs/tags/${next_tag}" >/dev/null; then
-        printf "release: tag '%s' already exists away from HEAD\n" "${next_tag}" >&2
-        return 1
-    fi
+    # A tag outside HEAD's history can hold the next version. Existing tags are
+    # never moved or deleted, so skip the number.
+    while git rev-parse --verify --quiet "refs/tags/${next_tag}" >/dev/null; do
+        printf "release: warning: skipping tag '%s', which exists outside HEAD's history\n" \
+            "${next_tag}" >&2
+        next_tag="$(release_next_tag "${next_tag}" patch)"
+    done
+    version="${next_tag#v}"
 
     release_update_version_files "${version}"
     release_set_readme_version "${version}"
