@@ -16,12 +16,14 @@ use std::time::{Duration, SystemTime};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
     enable_raw_mode, size,
 };
+use crossterm::{execute, queue};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use unicode_width::UnicodeWidthChar;
 
 use crate::cli::{SendSource, build_send_envelope};
 use crate::error::{BatonError, Result};
@@ -32,7 +34,7 @@ use crate::service::{self, SessionLiveness, SessionView};
 
 const MAX_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_TAIL_LINES: usize = 28;
-const MAX_CELL_CHARS: usize = 96;
+const MAX_CELL_WIDTH: usize = 96;
 const MAX_RUNTIME: Duration = Duration::from_secs(900);
 
 pub fn run(control: Option<String>) -> Result<()> {
@@ -417,21 +419,14 @@ impl PickerModel {
             Screen::Compose => self.render_compose(height),
         };
         lines.truncate(height.saturating_sub(1) as usize);
-        let mut frame = String::new();
-        for (index, line) in lines.iter().enumerate() {
-            if index > 0 {
-                frame.push('\n');
-            }
-            frame.push_str(&fit(line, width as usize));
-        }
         let mut out = io::stdout();
-        execute!(
-            out,
-            MoveTo(0, 0),
-            Clear(ClearType::All),
-            crossterm::style::Print(frame)
-        )
-        .map_err(|err| terminal_error("draw picker", err))?;
+        queue!(out, Clear(ClearType::All)).map_err(|err| terminal_error("draw picker", err))?;
+        for (row, line) in (0..height).zip(&lines) {
+            // Raw mode turns off newline translation, so `\n` would not return
+            // to column 0.
+            queue!(out, MoveTo(0, row), Print(fit(line, width as usize)))
+                .map_err(|err| terminal_error("draw picker", err))?;
+        }
         out.flush()
             .map_err(|err| terminal_error("flush picker", err))
     }
@@ -636,16 +631,16 @@ fn role_trail_lines(path: &Path) -> Vec<String> {
             for turn in session.turns {
                 lines.push(format!(
                     "  > {}",
-                    single_line(&turn.request.prompt, MAX_CELL_CHARS)
+                    single_line(&turn.request.prompt, MAX_CELL_WIDTH)
                 ));
                 match turn.outcome {
                     Some(Outcome::Ok { reply, .. }) => {
-                        lines.push(format!("  < {}", single_line(&reply, MAX_CELL_CHARS)))
+                        lines.push(format!("  < {}", single_line(&reply, MAX_CELL_WIDTH)))
                     }
                     Some(Outcome::Error { kind, message, .. }) => lines.push(format!(
                         "  ! {}: {}",
                         kind,
-                        single_line(&message, MAX_CELL_CHARS)
+                        single_line(&message, MAX_CELL_WIDTH)
                     )),
                     None => lines.push("  … turn has no outcome yet".to_string()),
                 }
@@ -676,7 +671,7 @@ fn raw_tail_lines_from_bytes(bytes: &[u8]) -> Vec<String> {
     text.lines()
         .rev()
         .take(MAX_TAIL_LINES)
-        .map(|line| format!("  {}", single_line(line, MAX_CELL_CHARS)))
+        .map(|line| format!("  {}", single_line(line, MAX_CELL_WIDTH)))
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -698,17 +693,32 @@ fn read_tail_bytes(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Flattens `text` to one line of at most `max` terminal cells. Control
+/// characters are dropped: they have no width, and one from a log could move
+/// the cursor.
 fn single_line(text: &str, max: usize) -> String {
+    let budget = max.saturating_sub(1); // the last cell is kept for `…`
     let mut output = String::new();
+    let mut used = 0;
     for character in text.chars() {
-        if output.chars().count() >= max.saturating_sub(1) {
+        let character = match character {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        };
+        let width = match character {
+            // Emoji presentation: many terminals widen the character before it.
+            '\u{fe0f}' => 1,
+            other => match other.width() {
+                Some(width) => width,
+                None => continue,
+            },
+        };
+        if used + width > budget {
             output.push('…');
             break;
         }
-        output.push(match character {
-            '\n' | '\r' | '\t' => ' ',
-            other => other,
-        });
+        used += width;
+        output.push(character);
     }
     output
 }
@@ -813,6 +823,29 @@ mod tests {
     fn single_line_is_bounded_and_flattens_text() {
         assert_eq!(single_line("a\nb\tc", 10), "a b c");
         assert_eq!(single_line("abcdefgh", 5), "abcd…");
+    }
+
+    #[test]
+    fn single_line_counts_terminal_cells() {
+        assert_eq!(single_line("中文字", 7), "中文字");
+        assert_eq!(single_line("中文字", 6), "中文…");
+        assert_eq!(single_line("中文字", 5), "中文…");
+        // A wide character never straddles the edge.
+        assert_eq!(single_line("中文字", 4), "中…");
+        // Combining marks take no cell and stay with their base.
+        assert_eq!(
+            single_line("e\u{301}e\u{301}e\u{301}", 3),
+            "e\u{301}e\u{301}…"
+        );
+        assert_eq!(single_line("❤\u{fe0f}❤\u{fe0f}", 3), "❤\u{fe0f}…");
+    }
+
+    #[test]
+    fn fit_drops_terminal_controls() {
+        assert_eq!(
+            fit("\u{1b}[2J\u{7}a\u{8}\u{7f}b\u{9b}1Hc\nd", 40),
+            "[2Jab1Hc d"
+        );
     }
 
     #[test]
