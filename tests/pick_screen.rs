@@ -5,9 +5,12 @@ mod common {
     pub mod pty;
 }
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use common::pty::{PtySession, screen_rows};
 use serde_json::json;
@@ -206,4 +209,118 @@ fn every_screen_keeps_one_line_per_row_at_110_columns() {
 #[test]
 fn every_screen_keeps_one_line_per_row_at_40_columns() {
     check_every_screen(40, 24);
+}
+
+#[test]
+fn last_activity_age_advances_without_any_event() {
+    let fixture = Fixture::new("age");
+    let mut picker = fixture.pick(110, 24);
+    let shown = RefCell::new(String::new());
+    let age = |screen: &vt100::Screen| {
+        screen_rows(screen)
+            .iter()
+            .find(|row| row.contains("] reviewer "))
+            .and_then(|row| row.split_once(" last ")?.1.split_once(" queue "))
+            .map(|(age, _)| age.trim().to_string())
+            .ok_or_else(|| "no age on the reviewer row".to_string())
+    };
+    picker.wait_for("first age", |screen| {
+        *shown.borrow_mut() = age(screen)?;
+        Ok(())
+    });
+    picker.wait_for_within(Duration::from_secs(7), "a newer age", |screen| {
+        let now = age(screen)?;
+        if now == *shown.borrow() {
+            return Err(format!("the age is still {now:?}"));
+        }
+        Ok(())
+    });
+    picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
+}
+
+#[test]
+fn refreshes_keep_the_operator_state_and_show_their_errors() {
+    let fixture = Fixture::new("refresh-state");
+    let mut picker = fixture.pick(110, 24);
+    let title = format!("{TITLE}reviewer / svc-b");
+    let keys = "Enter send  Esc cancel";
+
+    // Keys sent before raw mode is on would be translated by the terminal.
+    picker.wait_for("list", |screen| {
+        if screen_rows(screen)[3].starts_with("> [failed]") {
+            Ok(())
+        } else {
+            Err("the list is not open".to_string())
+        }
+    });
+    picker.send("j\rmhalf-typed");
+    wait_for_layout(
+        &mut picker,
+        "half-typed message",
+        &[&title, keys, "", "message: half-typed"],
+    );
+    // Long enough for a timed refresh. The next key then shows what it kept.
+    thread::sleep(Duration::from_secs(6));
+    picker.send("!");
+    wait_for_layout(
+        &mut picker,
+        "message after a timed refresh",
+        &[&title, keys, "", "message: half-typed!"],
+    );
+
+    let sessions = fixture.control().join("sessions");
+    let malformed = sessions.join("malformed.json");
+    fs::write(&malformed, "{ not json").expect("add a malformed record");
+    let skipping = "skipping malformed session record";
+    wait_for_layout(
+        &mut picker,
+        "skipped record",
+        &[&title, keys, skipping, "message: half-typed!"],
+    );
+    fs::remove_file(&malformed).expect("remove the malformed record");
+
+    let unreadable = sessions.join("unreadable.json");
+    fs::create_dir(&unreadable).expect("add an unreadable record");
+    wait_for_layout(
+        &mut picker,
+        "refresh error",
+        &[&title, keys, "refresh failed: ", "message: half-typed!"],
+    );
+    picker.send("?");
+    wait_for_layout(
+        &mut picker,
+        "typing under a refresh error",
+        &[&title, keys, "refresh failed: ", "message: half-typed!?"],
+    );
+
+    fs::remove_dir(&unreadable).expect("remove the unreadable record");
+    wait_for_layout(
+        &mut picker,
+        "recovered refresh",
+        &[&title, keys, "", "message: half-typed!?"],
+    );
+
+    picker.send("\u{1b}");
+    picker.wait_for("tail", |screen| {
+        if screen_rows(screen)[1].starts_with("Esc list") {
+            Ok(())
+        } else {
+            Err("the tail is not open".to_string())
+        }
+    });
+    picker.send("\u{1b}");
+    picker.wait_for("list with the same selection", |screen| {
+        let rows = screen_rows(screen);
+        if rows
+            .iter()
+            .any(|row| row.starts_with("> [failed] reviewer "))
+        {
+            Ok(())
+        } else {
+            Err("reviewer is not selected".to_string())
+        }
+    });
+    picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
 }

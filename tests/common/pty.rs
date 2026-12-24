@@ -71,10 +71,20 @@ impl PtySession {
             .expect("write pty input");
     }
 
-    /// Replays output until `check` accepts the screen. Panics with the last
-    /// refusal and the screen if that does not happen before the deadline.
+    /// `wait_for_within` with a limit that only catches a hang.
     pub fn wait_for(&mut self, what: &str, check: impl Fn(&vt100::Screen) -> Result<(), String>) {
-        let deadline = Instant::now() + DEADLINE;
+        self.wait_for_within(DEADLINE, what, check);
+    }
+
+    /// Replays output until `check` accepts the screen. Panics with the last
+    /// refusal and the screen if that does not happen within `limit`.
+    pub fn wait_for_within(
+        &mut self,
+        limit: Duration,
+        what: &str,
+        check: impl Fn(&vt100::Screen) -> Result<(), String>,
+    ) {
+        let deadline = Instant::now() + limit;
         loop {
             let Err(refusal) = check(self.parser.screen()) else {
                 return;
