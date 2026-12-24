@@ -4,8 +4,8 @@
 //! snapshots of the durable service registry: one after every filesystem event
 //! and one every `REFRESH_INTERVAL`, because a process death and the passing of
 //! time raise no event. Session inspection does not mutate service state; an
-//! explicit operator action can enqueue a message for the selected role through
-//! its existing mailbox.
+//! explicit operator action can enqueue a message for the selected session
+//! through its existing mailbox.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -30,12 +30,15 @@ use crate::cli::{SendSource, build_send_envelope};
 use crate::error::{BatonError, Result};
 use crate::log::{self, Outcome};
 use crate::mailbox::{self, MailboxDaemon, MailboxState};
+use crate::message::MessageKind;
 use crate::roles::{self, RolesHome};
 use crate::service::{self, SessionLiveness, SessionView};
 
 const MAX_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_TAIL_LINES: usize = 28;
 const MAX_CELL_WIDTH: usize = 96;
+const MIN_LABEL_WIDTH: usize = 20;
+const MIN_ID_WIDTH: usize = 18;
 const MAX_RUNTIME: Duration = Duration::from_secs(900);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -247,11 +250,7 @@ impl PickerModel {
             .into_iter()
             .map(|view| self.build_row(view))
             .collect::<Vec<_>>();
-        rows.sort_by(|a, b| {
-            role_name(&a.view)
-                .cmp(role_name(&b.view))
-                .then_with(|| a.view.id.cmp(&b.view.id))
-        });
+        rows.sort_by_cached_key(|row| (label(&row.view), row.view.id.clone()));
         self.rows = rows;
         self.selected = selected_id
             .as_deref()
@@ -374,13 +373,13 @@ impl PickerModel {
         let body = std::mem::take(&mut self.compose_body);
         match self.send_message(body) {
             Ok(message_id) => {
-                let role = self
+                let target = self
                     .compose_target
                     .as_deref()
                     .and_then(|id| self.rows.iter().find(|row| row.view.id == id))
-                    .map(|row| role_name(&row.view).to_string())
-                    .unwrap_or_else(|| "selected role".to_string());
-                self.notice = Some(format!("sent {message_id} to {role}"));
+                    .map(|row| short_label(&row.view, 2 * MIN_LABEL_WIDTH))
+                    .unwrap_or_else(|| "selected session".to_string());
+                self.notice = Some(format!("sent {message_id} to {target}"));
             }
             Err(err) => self.notice = Some(format!("send failed: {}", short_error(&err))),
         }
@@ -398,19 +397,10 @@ impl PickerModel {
             .iter()
             .find(|row| row.view.id == target)
             .ok_or_else(|| BatonError::Config(format!("session {target} no longer exists")))?;
-        let role = row
-            .view
-            .spec
-            .role
-            .as_deref()
-            .map(str::trim)
-            .filter(|role| !role.is_empty())
-            .ok_or_else(|| BatonError::Config("selected session has no role".to_string()))?
-            .to_string();
         let inbox = PathBuf::from(&row.view.spec.inbox);
         let mut envelope = build_send_envelope(
             &SendSource::Body(body),
-            Some(role),
+            role(&row.view).map(str::to_string),
             Some("operator".to_string()),
             None,
             None,
@@ -442,7 +432,7 @@ impl PickerModel {
             if let Some(path) = &row.view.stderr_path {
                 paths.push(path.clone());
             }
-            if let Some(role) = &row.view.spec.role
+            if let Some(role) = role(&row.view)
                 && let Ok(role_dir) = self.home.role_dir(role)
             {
                 paths.push(role_dir.join("sessions"));
@@ -464,9 +454,9 @@ impl PickerModel {
             (width, height)
         };
         let mut lines = match self.screen {
-            Screen::List => self.render_list(height),
-            Screen::Tail => self.render_tail(height),
-            Screen::Compose => self.render_compose(height),
+            Screen::List => self.render_list(width, height),
+            Screen::Tail => self.render_tail(width, height),
+            Screen::Compose => self.render_compose(width, height),
         };
         if let Some(problem) = &self.refresh_problem {
             // Every screen leaves its third line blank, so nothing moves.
@@ -498,7 +488,7 @@ impl PickerModel {
         Ok(())
     }
 
-    fn render_list(&self, height: u16) -> Vec<String> {
+    fn render_list(&self, width: u16, height: u16) -> Vec<String> {
         let mut lines = vec![
             "baton pick  —  managed sessions".to_string(),
             format!(
@@ -511,6 +501,7 @@ impl PickerModel {
             lines.push("No managed service sessions.".to_string());
             return lines;
         }
+        let label_width = self.label_width(width);
         let visible = (height as usize).saturating_sub(lines.len() + 1);
         let start = self
             .selected
@@ -518,7 +509,8 @@ impl PickerModel {
             .min(self.rows.len().saturating_sub(visible));
         for (index, row) in self.rows.iter().enumerate().skip(start).take(visible) {
             let marker = if index == self.selected { '>' } else { ' ' };
-            let role = role_name(&row.view);
+            let label = short_label(&row.view, label_width);
+            let padding = label_width.saturating_sub(cells(&label));
             let activity = row
                 .last_activity
                 .map(format_age)
@@ -529,9 +521,9 @@ impl PickerModel {
                 .map(|text| format!("  {text}"))
                 .unwrap_or_default();
             lines.push(format!(
-                "{marker} [{:<6}] {:<20} {:<18} last {:<8} queue {:<3}{}",
+                "{marker} [{:<6}] {label}{:padding$} {:<MIN_ID_WIDTH$} last {:<8} queue {:<3}{}",
                 row.state.label(),
-                role,
+                "",
                 row.view.id,
                 activity,
                 row.queue_depth,
@@ -546,13 +538,29 @@ impl PickerModel {
         lines
     }
 
-    fn render_tail(&self, height: u16) -> Vec<String> {
+    /// The width of the list's label column: enough for the longest label of a
+    /// session without a role, if the other columns leave that much.
+    fn label_width(&self, width: u16) -> usize {
+        let id = self.rows.iter().map(|row| cells(&row.view.id)).max();
+        // The rest of a row up to its detail, and the cell `fit` keeps free.
+        let other = "> [failed]   last 12345678 queue 123".len() + 1;
+        let room = (width as usize).saturating_sub(other + id.unwrap_or(0).max(MIN_ID_WIDTH));
+        self.rows
+            .iter()
+            .filter(|row| role(&row.view).is_none())
+            .map(|row| cells(&label(&row.view)))
+            .max()
+            .unwrap_or(0)
+            .min(room)
+            .max(MIN_LABEL_WIDTH)
+    }
+
+    fn render_tail(&self, width: u16, height: u16) -> Vec<String> {
         let Some(row) = self.selected_row() else {
             return vec!["No session selected.  Esc returns to the list.".to_string()];
         };
-        let role = role_name(&row.view);
         let mut lines = vec![
-            format!("baton pick  —  {role} / {}", row.view.id),
+            session_title(&row.view, width),
             "Esc list  m message  q quit  (live tail; files update on events)".to_string(),
             String::new(),
         ];
@@ -560,18 +568,19 @@ impl PickerModel {
             lines.push(format!("status: {notice}"));
             lines.push(String::new());
         }
-        lines.extend(build_tail(row, &self.home));
-        lines.truncate((height as usize).saturating_sub(1));
+        let height = (height as usize).saturating_sub(1);
+        let room = height.saturating_sub(lines.len());
+        lines.extend(build_tail(row, &self.home, room));
+        lines.truncate(height);
         lines
     }
 
-    fn render_compose(&self, height: u16) -> Vec<String> {
+    fn render_compose(&self, width: u16, height: u16) -> Vec<String> {
         let Some(row) = self.selected_row() else {
             return vec!["No session selected.  Esc cancels the message.".to_string()];
         };
-        let role = role_name(&row.view);
         let mut lines = vec![
-            format!("baton pick  —  {role} / {}", row.view.id),
+            session_title(&row.view, width),
             "Enter send  Esc cancel  Ctrl-C/Ctrl-Q quit".to_string(),
             String::new(),
             format!("message: {}", self.compose_body),
@@ -584,8 +593,47 @@ impl PickerModel {
     }
 }
 
-fn role_name(view: &SessionView) -> &str {
-    view.spec.role.as_deref().unwrap_or("(role-less)")
+/// The session's role; a blank one counts as none.
+fn role(view: &SessionView) -> Option<&str> {
+    view.spec
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+}
+
+/// What the operator knows a session by: its role, or else its inbox path
+/// without the trailing `inbox`, which every such path shares.
+fn label(view: &SessionView) -> String {
+    if let Some(role) = role(view) {
+        return role.to_string();
+    }
+    let inbox = Path::new(&view.spec.inbox);
+    let shown = inbox
+        .parent()
+        .filter(|parent| inbox.ends_with("inbox") && !parent.as_os_str().is_empty())
+        .unwrap_or(inbox);
+    single_line(&shown.to_string_lossy(), usize::MAX)
+}
+
+/// The label, with a path cut to `max` cells. The cut is on the left, because
+/// paths differ at the end.
+fn short_label(view: &SessionView, max: usize) -> String {
+    let label = label(view);
+    if role(view).is_some() {
+        label
+    } else {
+        cut_left(&label, max)
+    }
+}
+
+fn session_title(view: &SessionView, width: u16) -> String {
+    let start = "baton pick  —  ";
+    let end = format!(" / {}", view.id);
+    // `fit` keeps the last cell free.
+    let room = (width as usize).saturating_sub(cells(start) + cells(&end) + 1);
+    let label = short_label(view, room.max(MIN_LABEL_WIDTH));
+    format!("{start}{label}{end}")
 }
 
 fn short_error(err: &BatonError) -> String {
@@ -622,7 +670,7 @@ fn latest_activity(view: &SessionView, home: &RolesHome) -> Option<SystemTime> {
     .flatten()
     .filter_map(|path| latest_mtime(&path))
     .max();
-    if let Some(role) = &view.spec.role
+    if let Some(role) = role(view)
         && let Ok(role_dir) = home.role_dir(role)
         && let Some(role_time) = latest_mtime(&role_dir.join("sessions"))
     {
@@ -640,17 +688,28 @@ fn latest_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
-fn build_tail(row: &SessionRow, home: &RolesHome) -> Vec<String> {
+/// The tail of `row`, which has `room` lines on the screen.
+fn build_tail(row: &SessionRow, home: &RolesHome, room: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Some(role) = &row.view.spec.role
-        && let Ok(role_dir) = home.role_dir(role)
-        && let Some(path) = newest_file(&role_dir.join("sessions"), Some("jsonl"))
-    {
-        lines.push(format!("[role trail: {}]", path.display()));
-        lines.extend(role_trail_lines(&path));
+    let inbox = PathBuf::from(&row.view.spec.inbox);
+    if let Some(role) = role(&row.view) {
+        if let Ok(role_dir) = home.role_dir(role)
+            && let Some(path) = newest_file(&role_dir.join("sessions"), Some("jsonl"))
+        {
+            lines.push(format!("[role trail: {}]", path.display()));
+            lines.extend(role_trail_lines(&path));
+        }
+    } else {
+        // Two lines a turn in half of the room: every message that is read is
+        // also visible, and so are the diagnostics below.
+        let turns = (room / 4).clamp(1, MAX_TAIL_LINES / 2);
+        let messages = mailbox_lines(&inbox, Path::new(&row.view.spec.outbox), turns);
+        if !messages.is_empty() {
+            lines.push(format!("[mailbox: {}]", inbox.display()));
+            lines.extend(messages);
+        }
     }
 
-    let inbox = PathBuf::from(&row.view.spec.inbox);
     if let Some(path) = newest_file(&inbox.join("agent-stderr"), Some("stderr")) {
         lines.push(format!("[agent diagnostics: {}]", path.display()));
         lines.extend(raw_tail_lines(&path));
@@ -685,6 +744,50 @@ fn newest_file(dir: &Path, extension: Option<&str>) -> Option<PathBuf> {
         })
         .max_by_key(|(modified, _)| *modified)
         .map(|(_, path)| path)
+}
+
+/// The newest `turns` requests the session has claimed or done, oldest first,
+/// each with its reply if that is still in `outbox`. Replies are only read, so
+/// a sender waiting for one still gets it. A request file that cannot be read
+/// or parsed is left out, without an older one in its place: at most `turns`
+/// requests and as many replies are parsed, however large `done/` is.
+fn mailbox_lines(inbox: &Path, outbox: &Path, turns: usize) -> Vec<String> {
+    let mut requests = ["claimed", "done"]
+        .into_iter()
+        .filter_map(|child| fs::read_dir(inbox.join(child)).ok())
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let key = mailbox::json_key(&entry.path())?;
+            let metadata = entry.metadata().ok()?;
+            let modified = metadata.modified().ok()?;
+            metadata.is_file().then(|| (modified, key, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    requests.sort_unstable_by(|a, b| b.cmp(a));
+    requests.truncate(turns);
+
+    let mut lines = Vec::new();
+    for (_, key, path) in requests.iter().rev() {
+        let Ok(request) = mailbox::read_envelope(path) else {
+            continue;
+        };
+        lines.push(format!(
+            "  > {}",
+            single_line(&request.body, MAX_CELL_WIDTH)
+        ));
+        if let Ok(reply) = mailbox::read_envelope(&outbox.join(mailbox::file_name(key))) {
+            let mark = match reply.kind {
+                MessageKind::Error => '!',
+                _ => '<',
+            };
+            lines.push(format!(
+                "  {mark} {}",
+                single_line(&reply.body, MAX_CELL_WIDTH)
+            ));
+        }
+    }
+    lines
 }
 
 fn role_trail_lines(path: &Path) -> Vec<String> {
@@ -772,13 +875,8 @@ fn single_line(text: &str, max: usize) -> String {
             '\n' | '\r' | '\t' => ' ',
             other => other,
         };
-        let width = match character {
-            // Emoji presentation: many terminals widen the character before it.
-            '\u{fe0f}' => 1,
-            other => match other.width() {
-                Some(width) => width,
-                None => continue,
-            },
+        let Some(width) = char_cells(character) else {
+            continue;
         };
         if used + width > budget {
             output.push('…');
@@ -788,6 +886,36 @@ fn single_line(text: &str, max: usize) -> String {
         output.push(character);
     }
     output
+}
+
+/// The terminal cells `character` takes, or `None` for a control character.
+fn char_cells(character: char) -> Option<usize> {
+    match character {
+        // Emoji presentation: many terminals widen the character before it.
+        '\u{fe0f}' => Some(1),
+        other => other.width(),
+    }
+}
+
+fn cells(text: &str) -> usize {
+    text.chars().filter_map(char_cells).sum()
+}
+
+/// Keeps the end of a single-line `text` that is wider than `max` cells.
+fn cut_left(text: &str, max: usize) -> String {
+    if cells(text) <= max {
+        return text.to_string();
+    }
+    let mut start = text.len();
+    let mut used = 1; // the first cell is for `…`
+    for (index, character) in text.char_indices().rev() {
+        used += char_cells(character).unwrap_or(0);
+        if used > max {
+            break;
+        }
+        start = index;
+    }
+    format!("…{}", &text[start..])
 }
 
 fn fit(text: &str, width: usize) -> String {
@@ -863,7 +991,7 @@ fn existing_watch_path(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::MessageKind;
+    use crate::message::MessageEnvelope;
     use crate::service::SessionSpec;
     use crossterm::event::KeyEvent;
 
@@ -987,15 +1115,114 @@ mod tests {
     }
 
     #[test]
-    fn role_name_has_a_role_less_fallback() {
-        let view = SessionView {
-            id: "svc".to_string(),
-            pid: 1,
-            spec: spec(None, "/tmp/inbox"),
-            liveness: SessionLiveness::Dead,
-            stderr_path: Some(PathBuf::from("/tmp/stderr")),
-        };
-        assert_eq!(role_name(&view), "(role-less)");
+    fn cut_left_keeps_the_end_and_counts_terminal_cells() {
+        assert_eq!(cut_left("abcdef", 6), "abcdef");
+        assert_eq!(cut_left("abcdef", 5), "…cdef");
+        assert_eq!(cut_left("中文字", 6), "中文字");
+        assert_eq!(cut_left("中文字", 5), "…文字");
+        // A wide character never straddles the edge.
+        assert_eq!(cut_left("中文字", 4), "…字");
+    }
+
+    #[test]
+    fn label_is_the_role_or_the_inbox_path() {
+        let label_of = |role, inbox| label(&view("svc", role, inbox, SessionLiveness::Dead));
+        assert_eq!(label_of(Some("dev"), "/tmp/team/inbox"), "dev");
+        assert_eq!(label_of(None, "/tmp/team/inbox"), "/tmp/team");
+        assert_eq!(label_of(Some(" "), "/tmp/team/inbox"), "/tmp/team");
+        assert_eq!(label_of(None, "/tmp/team/queue"), "/tmp/team/queue");
+        assert_eq!(label_of(None, "/tmp/team/my-inbox"), "/tmp/team/my-inbox");
+        assert_eq!(label_of(None, "inbox"), "inbox");
+    }
+
+    fn envelope(kind: MessageKind, body: &str) -> String {
+        let envelope = MessageEnvelope::new("id", "conv", "a", "b", kind, body, 1);
+        serde_json::to_string(&envelope).expect("serialize envelope")
+    }
+
+    /// Writes a mailbox file that was last changed `age` seconds ago.
+    fn write_aged(path: &Path, content: &str, age: u64) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("create mailbox directory");
+        fs::write(path, content).expect("write mailbox file");
+        File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(age)))
+            .expect("age mailbox file");
+    }
+
+    #[test]
+    fn mailbox_tail_pairs_requests_with_replies_and_skips_bad_files() {
+        let root = temp_root("mailbox-tail");
+        let (inbox, outbox) = (root.join("inbox"), root.join("outbox"));
+        let request = |body| envelope(MessageKind::Request, body);
+        write_aged(&inbox.join("done/a.json"), &request("too old"), 60);
+        write_aged(&inbox.join("done/z.json"), &request("answered"), 50);
+        write_aged(&inbox.join("done/y.json"), &request("failed"), 40);
+        write_aged(&inbox.join("done/x.json"), "{ not json", 30);
+        write_aged(&inbox.join("done/w.json"), &request("bad reply"), 20);
+        write_aged(&inbox.join("claimed/v.json"), &request("in\nwork"), 10);
+        write_aged(&inbox.join("pending/u.json"), &request("queued"), 0);
+        write_aged(
+            &outbox.join("z.json"),
+            &envelope(MessageKind::Response, "reply"),
+            0,
+        );
+        write_aged(
+            &outbox.join("y.json"),
+            &envelope(MessageKind::Error, "broken"),
+            0,
+        );
+        write_aged(&outbox.join("w.json"), "{ not json", 0);
+
+        assert_eq!(
+            mailbox_lines(&inbox, &outbox, 5),
+            [
+                "  > answered",
+                "  < reply",
+                "  > failed",
+                "  ! broken",
+                "  > bad reply",
+                "  > in work",
+            ]
+        );
+        assert!(outbox.join("z.json").exists(), "the reply was consumed");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mailbox_tail_parses_only_what_it_shows() {
+        let root = temp_root("mailbox-large");
+        let (inbox, outbox) = (root.join("inbox"), root.join("outbox"));
+        let (done, request) = (inbox.join("done"), envelope(MessageKind::Request, "ask"));
+        fs::create_dir_all(&done).expect("create done");
+        fs::create_dir_all(&outbox).expect("create outbox");
+        let reply = envelope(MessageKind::Response, "answer");
+        for index in 0..10_000 {
+            fs::write(done.join(format!("{index}.json")), &request).expect("write request");
+        }
+        // Only the newest requests have a reply, so finding them all shows that
+        // the order is by time.
+        for index in 5_000..5_020 {
+            write_aged(&done.join(format!("{index}.json")), &request, 0);
+            fs::write(outbox.join(format!("{index}.json")), &reply).expect("write reply");
+        }
+        let mut model = model_with_row(&root, None, &inbox);
+        model.rows[0].view.spec.outbox = outbox.display().to_string();
+        open_tail(&mut model);
+
+        for height in [10, 24, 200] {
+            mailbox::ENVELOPE_READS.set(0);
+            model.rows[0] = model.build_row(model.rows[0].view.clone());
+            let shown = model
+                .render_tail(110, height)
+                .iter()
+                .filter(|line| *line == "  > ask" || *line == "  < answer")
+                .count();
+            assert!(shown >= 2, "no turn at height {height}");
+            assert_eq!(shown, mailbox::ENVELOPE_READS.get(), "height {height}");
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -1184,54 +1411,32 @@ mod tests {
     }
 
     #[test]
-    fn dead_and_roleless_messages_show_inline_errors_without_enqueue() {
+    fn dead_sessions_show_an_inline_error_without_enqueue() {
         let root = temp_root("compose-errors");
-        let dead_inbox = root.join("dead-inbox");
-        let mut dead = model_with_row(&root, Some("dead"), &dead_inbox);
-        open_tail(&mut dead);
-        dead.handle_input(Event::Key(KeyEvent::new(
-            KeyCode::Char('m'),
-            KeyModifiers::NONE,
-        )));
-        dead.handle_input(Event::Key(KeyEvent::new(
-            KeyCode::Char('x'),
-            KeyModifiers::NONE,
-        )));
-        dead.handle_input(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
-        assert_eq!(dead.screen, Screen::Tail);
-        assert!(
-            dead.notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("send failed"))
-        );
-        assert!(!dead_inbox.join("pending").exists());
-
-        let roleless_inbox = root.join("roleless-inbox");
-        let mut roleless = model_with_row(&root, None, &roleless_inbox);
-        open_tail(&mut roleless);
-        roleless.handle_input(Event::Key(KeyEvent::new(
-            KeyCode::Char('m'),
-            KeyModifiers::NONE,
-        )));
-        roleless.handle_input(Event::Key(KeyEvent::new(
-            KeyCode::Char('x'),
-            KeyModifiers::NONE,
-        )));
-        roleless.handle_input(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
-        assert_eq!(roleless.screen, Screen::Tail);
-        assert!(
-            roleless
-                .notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("has no role"))
-        );
-        assert!(!roleless_inbox.join("pending").exists());
+        for role in [Some("dead"), None] {
+            let dead_inbox = root.join("dead-inbox");
+            let mut dead = model_with_row(&root, role, &dead_inbox);
+            open_tail(&mut dead);
+            dead.handle_input(Event::Key(KeyEvent::new(
+                KeyCode::Char('m'),
+                KeyModifiers::NONE,
+            )));
+            dead.handle_input(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            )));
+            dead.handle_input(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
+            assert_eq!(dead.screen, Screen::Tail);
+            assert!(
+                dead.notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("send failed"))
+            );
+            assert!(!dead_inbox.join("pending").exists());
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1281,11 +1486,17 @@ mod tests {
     }
 
     #[test]
-    fn compose_delivers_operator_envelope_to_live_role() {
-        let root = temp_root("compose-send");
+    fn compose_delivers_operator_envelope_to_live_session() {
+        check_compose_delivery("compose-send", Some("reviewer"), "reviewer");
+        // The recipient `baton send` uses when none is given.
+        check_compose_delivery("compose-send-role-less", None, "agent-b");
+    }
+
+    fn check_compose_delivery(tag: &str, role: Option<&str>, to: &str) {
+        let root = temp_root(tag);
         let inbox = root.join("inbox");
         let live = mailbox::Mailbox::open(&inbox).expect("stub participant holds mailbox");
-        let mut model = model_with_row(&root, Some("reviewer"), &inbox);
+        let mut model = model_with_row(&root, role, &inbox);
         open_tail(&mut model);
         model.handle_input(Event::Key(KeyEvent::new(
             KeyCode::Char('m'),
@@ -1305,7 +1516,11 @@ mod tests {
         assert_eq!(model.screen, Screen::Tail);
         let notice = model.notice.as_deref().expect("delivery receipt");
         assert!(notice.starts_with("sent "), "receipt: {notice}");
-        assert!(notice.contains("reviewer"), "receipt: {notice}");
+        let name = short_label(&model.rows[0].view, 40);
+        assert!(
+            notice.ends_with(&format!(" to {name}")),
+            "receipt: {notice}"
+        );
         let claimed = live
             .claim_next()
             .expect("claim composed message")
@@ -1313,7 +1528,7 @@ mod tests {
         assert_eq!(claimed.request.kind, MessageKind::Request);
         assert_eq!(claimed.request.body, "hello qjk");
         assert_eq!(claimed.request.from, "operator");
-        assert_eq!(claimed.request.to, "reviewer");
+        assert_eq!(claimed.request.to, to);
         assert_eq!(claimed.request.origin.as_deref(), Some("operator"));
         drop(live);
         let _ = fs::remove_dir_all(root);
@@ -1339,7 +1554,7 @@ mod tests {
             })
             .collect();
 
-        let lines = model.render_list(40);
+        let lines = model.render_list(120, 40);
         let rendered = lines.join("\n");
         assert_eq!(
             rendered.matches("[idle  ]").count(),
@@ -1369,7 +1584,7 @@ mod tests {
         };
 
         assert_eq!(
-            build_tail(&row, &home),
+            build_tail(&row, &home, 20),
             vec!["No durable log output is available yet.".to_string()]
         );
         let _ = fs::remove_dir_all(root);

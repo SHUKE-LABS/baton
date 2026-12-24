@@ -393,7 +393,7 @@ enum Command {
     /// Print a role's effective resolved identity — each value and the layer it
     /// came from (`flag`/`env`/`role`/`defaults`/`default`).
     RoleShow { name: String },
-    /// Browse managed service sessions in a terminal picker with live role tails
+    /// Browse managed service sessions in a terminal picker with live tails
     /// and operator message sending.
     Pick { control: Option<String> },
     /// A host-owned `baton service` supervisor invocation — see

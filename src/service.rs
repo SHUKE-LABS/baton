@@ -1177,6 +1177,21 @@ mod imp {
         })
     }
 
+    /// Reads `/proc/<pid>/stat`. The kernel cuts a process name at 15 bytes, so
+    /// it need not be UTF-8; no parsed field is affected. A process that exits
+    /// between open and read gives `ESRCH`, reported as `NotFound` like one that
+    /// was gone before the open.
+    #[cfg(target_os = "linux")]
+    fn read_linux_stat(pid: u32) -> std::io::Result<String> {
+        match fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => Ok(String::from_utf8_lossy(&stat).into_owned()),
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn process_probe(pid: u32) -> ProbeResult<ProcessProbe> {
         if pid <= 1 {
@@ -1184,7 +1199,7 @@ mod imp {
         }
         #[cfg(test)]
         note_process_probe();
-        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        match read_linux_stat(pid) {
             Ok(stat) => parse_linux_process_probe(&stat)
                 .map(ProbeResult::Present)
                 .unwrap_or(ProbeResult::Unreadable),
@@ -1589,7 +1604,7 @@ mod imp {
             let Ok(pid) = name.parse::<u32>() else {
                 return Liveness::Unresolved;
             };
-            let stat = match fs::read_to_string(entry.path().join("stat")) {
+            let stat = match read_linux_stat(pid) {
                 Ok(stat) => stat,
                 // The pid vanished between the directory yield and this read.
                 // A process that no longer exists cannot be a live member, so
@@ -5890,6 +5905,35 @@ mod imp {
 
             drop(churn);
             signal_group(running.record.pid, libc::SIGKILL).expect("kill group descendant");
+        }
+
+        /// A process name cut inside a multi-byte character, anywhere on the
+        /// host, must not make every scan unresolved: a timed-out task would
+        /// then never be killed.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn liveness_probes_accept_a_process_name_that_is_not_utf8() {
+            let _guard = serialize_forks_and_locks();
+            let mut child = Command::new("sh")
+                .args(["-c", r"printf 'cut\344' >/proc/$$/comm; echo; read _"])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn renamed process");
+            let mut renamed = [0];
+            std::io::Read::read_exact(child.stdout.as_mut().expect("stdout"), &mut renamed)
+                .expect("wait for the new name");
+            let pid = child.id();
+            let comm = fs::read(format!("/proc/{pid}/comm"));
+            let group = process_group_member_liveness(pid);
+            let probe = process_probe(pid);
+            child.kill().expect("kill renamed process");
+            child.wait().expect("reap renamed process");
+
+            assert_eq!(comm.expect("read the new name"), b"cut\xe4\n");
+            assert_eq!(group, Liveness::Live);
+            assert!(matches!(probe, ProbeResult::Present(_)));
         }
 
         /// Max-duration escalation after the direct leader exits still

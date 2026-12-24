@@ -256,8 +256,10 @@ baton service teardown [--control <dir>] [--force]
   a bounded tail, `m` opens a one-line operator message prompt, `Enter` sends,
   and `Esc` cancels composition or returns to the list. `q` exits outside
   composition, `Ctrl-C` or `Ctrl-Q` always exits, and inside composition `q` is
-  message text. The list shows the session role, id, queue depth, and best-effort
-  last activity. Its
+  message text. The list shows the session label, id, queue depth, and best-effort
+  last activity. The label is the session's role. A session without a role is
+  labelled with its inbox path, without the trailing `inbox` component; a path
+  that does not fit is cut on the left, because paths differ at the end. The
   `busy` state means a live service process and live mailbox daemon have a
   claim; `idle` means both are live with no claim. `failed` is explicit and
   fail-closed: it covers dead or unresolved service liveness, a stale claim,
@@ -265,7 +267,12 @@ baton service teardown [--control <dir>] [--force]
   error streak.
 
   The tail reads the newest per-role JSONL trail, persisted external-agent
-  stderr, and the service session's captured stderr on Unix. A missing source
+  stderr, and the service session's captured stderr on Unix. A session without a
+  role has no trail, so its conversation comes from its mailbox: the newest
+  requests in `claimed/` and `done/`, each with its reply while that is still in
+  the outbox. Replies are read in place, never claimed. The height of the
+  terminal sets how many messages are read, and an unreadable or malformed one
+  is left out. A missing source
   is skipped and a torn final JSONL line is tolerated; on Windows the
   Unix-only service-stderr source is simply unavailable. `notify`'s native
   filesystem watcher refreshes the picker as soon as a watched path changes. A
@@ -276,9 +283,10 @@ baton service teardown [--control <dir>] [--force]
   and named in the same place. The picker does not create mailbox lockfiles:
   status probes an existing `serve.lock` only, so inspecting an absent mailbox
   remains side-effect free. A confirmed message is the explicit mutation: it uses the
-  existing mailbox send path and requires the selected role's live daemon;
-  dead, unknown, or role-less destinations show an inline error and leave the
-  picker running.
+  existing mailbox send path and requires the selected session's live daemon;
+  dead or unknown destinations show an inline error and leave the picker
+  running. The envelope's `from` and `origin` are `operator`. Its `to` is the
+  session's role, or the `baton send` default for a session without one.
 
   Process liveness is the host-side service truth. Because a Linux PID
   namespace cannot safely inspect the host PIDs in the records, `baton pick`
