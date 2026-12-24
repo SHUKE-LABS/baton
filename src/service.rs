@@ -1662,6 +1662,14 @@ mod imp {
         let Ok(output) = std::str::from_utf8(&output.stdout) else {
             return Liveness::Unresolved;
         };
+        parse_ps_group_liveness(output, pgid)
+    }
+
+    /// Reads `ps -o pid=,pgid=,state=` output for a live member of `pgid`. A
+    /// malformed line makes the scan incomplete, whichever group it is from.
+    /// Compiled for Linux tests too, so they cover it on every Unix.
+    #[cfg(any(test, not(target_os = "linux")))]
+    fn parse_ps_group_liveness(output: &str, pgid: u32) -> Liveness {
         let mut found_member = false;
         let mut found_live_member = false;
         for line in output.lines() {
@@ -1681,12 +1689,14 @@ mod imp {
             if pid == 0 || current_pgid == 0 || fields[2].is_empty() {
                 return Liveness::Unresolved;
             }
-            let Some(is_zombie) = parse_process_state(fields[2]) else {
-                return Liveness::Unresolved;
-            };
+            // Before the state check: an unrelated process in a state unknown
+            // here, such as one that is exiting, must not hide this group.
             if current_pgid != pgid {
                 continue;
             }
+            let Some(is_zombie) = parse_process_state(fields[2]) else {
+                return Liveness::Unresolved;
+            };
             found_member = true;
             if !is_zombie {
                 found_live_member = true;
@@ -5835,6 +5845,48 @@ mod imp {
             assert!(child.try_wait().expect("poll unresolved task").is_none());
             signal_group(running.record.pid, libc::SIGKILL).expect("clean up unresolved task");
             child.wait().expect("wait for unresolved task");
+        }
+
+        /// macOS reports a state such as `?Es` for a process that is exiting.
+        /// In another group it says nothing about this one.
+        #[test]
+        fn ps_group_scan_ignores_the_state_of_other_groups() {
+            let output = "  10    10 ?Es\n  21    20 S\n  30    30 ?s\n";
+            assert_eq!(parse_ps_group_liveness(output, 20), Liveness::Live);
+        }
+
+        /// A member in an unknown state, or a line that cannot be assigned to
+        /// a group, leaves the scan incomplete even beside a live member.
+        #[test]
+        fn ps_group_scan_is_unresolved_when_incomplete() {
+            for line in [
+                "22 20 ?Es",
+                "22 20",
+                "22 20 S extra",
+                "0 30 S",
+                "x 30 S",
+                "22 0 S",
+                "22 x S",
+            ] {
+                let output = format!("21 20 S\n{line}\n");
+                assert_eq!(
+                    parse_ps_group_liveness(&output, 20),
+                    Liveness::Unresolved,
+                    "{line:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn ps_group_scan_needs_a_non_zombie_member() {
+            assert_eq!(
+                parse_ps_group_liveness("21 20 Z\n30 30 S\n", 20),
+                Liveness::Dead
+            );
+            assert_eq!(
+                parse_ps_group_liveness("30 30 S\n", 20),
+                Liveness::Unresolved
+            );
         }
 
         /// A `/proc` entry that disappears mid-scan is absence of evidence,
