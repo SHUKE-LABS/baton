@@ -2542,16 +2542,17 @@ mod tests {
     /// from exec'ing `sleep`, so killing the shell leaves a grandchild holding
     /// every pipe.
     ///
-    /// The limit is far above the 1.5 s deadline because off Linux the kill
-    /// runs `ps`, which can wait seconds for the test-only fork lock. It only
-    /// has to stay below the agent's `sleep`.
+    /// The deadline leaves a slow machine time to start the shell and write
+    /// `started`. The limit is far above it because off Linux the kill runs
+    /// `ps`, which can wait seconds for the test-only fork lock. It only has to
+    /// stay below the agent's `sleep`.
     #[test]
     fn external_agent_deadline_covers_a_blocked_stdin_write() {
         let dir = TempDir::new("ext-unread-timeout");
         let participant = external_agent(
             "echo > started; sleep 60; :",
             &dir.path,
-            Duration::from_millis(1500),
+            Duration::from_secs(5),
         );
 
         let response = participant.respond(&oversized_request());
@@ -2693,6 +2694,9 @@ mod tests {
     }
 
     /// A timed-out turn also folds buffered stderr into the transport error.
+    ///
+    /// The timeout counts from spawn, so it has to leave a slow machine time to
+    /// start `sh` and write the line, and stay below the child's `sleep`.
     #[test]
     fn capture_child_output_folds_stderr_on_timeout() {
         let err = capture_child_output(
@@ -2705,7 +2709,7 @@ mod tests {
             &[],
             None,
             b"",
-            Some(Duration::from_millis(150)),
+            Some(Duration::from_secs(5)),
         )
         .unwrap_err();
         assert!(
