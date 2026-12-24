@@ -63,6 +63,15 @@ background process's output (e.g. `server >server.log 2>&1 &`). For the same
 reason a wrapper that passes its stdout through a helper process must wait for
 that helper before exiting.
 
+A turn that exceeds `--agent-timeout-ms` ends the agent's whole process tree:
+the agent and everything it started, background processes included, are gone
+before the timeout error is delivered. If one of them cannot be ended, `serve`
+logs a warning naming its PID or the error, delivers the timeout error anyway
+and carries on. On Unix, descendants are found through their parent, so one that
+has already been reparented away from the agent (a daemon that double-forks) is
+not covered. On Windows the agent runs in its own Job Object, which covers
+those too.
+
 ## Reply shape: the output adapter
 
 By default the **whole** stdout is the reply body — correct for a backend that

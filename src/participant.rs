@@ -36,6 +36,7 @@ use crate::message::WrappedExchange;
 use crate::message::{MessageEnvelope, MessageKind};
 #[cfg(feature = "local")]
 use crate::model::Prompt;
+use crate::process_tree::Tree;
 #[cfg(feature = "local")]
 use crate::transport::Transport;
 
@@ -1013,9 +1014,10 @@ fn append_windows_msvc_arg(line: &mut String, token: &str) {
 /// at [`MAX_STDOUT_BYTES`] with tail retention; stderr is capped at
 /// [`MAX_STDERR_BYTES`].
 ///
-/// A child still running at `read_timeout` is killed and reaped; `None` waits
-/// for its exit with no deadline — termination then comes only from the caller's
-/// own stop/teardown of the parent process tree. Returns `Ok((stdout, stderr))`
+/// A child still running at `read_timeout` is killed with everything it started
+/// (see [`Tree`]); `None` waits for its exit with no deadline — termination then
+/// comes only from the caller's own stop/teardown of the parent process tree.
+/// After any other failure only the child itself is killed. Returns `Ok((stdout, stderr))`
 /// only when the child exits 0 (either string may be empty — the caller decides
 /// what empty means), whether or not it read all of `payload`; a spawn failure,
 /// a non-zero exit (stderr folded into the message), a timeout, or an I/O error
@@ -1077,7 +1079,7 @@ fn capture_child_output(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let mut child = {
+    let (mut child, tree) = {
         // Under `cargo test` this crate's flock-assertion tests share an
         // address space with this fork, and a child forked while another
         // thread holds a lock inherits that descriptor — keeping the lock
@@ -1087,7 +1089,7 @@ fn capture_child_output(
         // Compiled out entirely for the shipped binary.
         #[cfg(test)]
         let _fork_guard = crate::test_support::serialize_forks_and_locks();
-        command.spawn().map_err(|err| {
+        Tree::spawn(&mut command).map_err(|err| {
             BatonError::Io(format!("could not spawn child process {program:?}: {err}"))
         })?
     };
@@ -1115,6 +1117,7 @@ fn capture_child_output(
     });
 
     let mut poll = Duration::from_millis(1);
+    let mut timed_out = false;
     let waited: std::result::Result<_, TurnFailure> = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -1133,6 +1136,7 @@ fn capture_child_output(
         if let Some(timeout) = read_timeout {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                timed_out = true;
                 break Err((
                     BatonError::Transport,
                     format!("child process exceeded the {timeout:?} read timeout"),
@@ -1153,7 +1157,9 @@ fn capture_child_output(
             }
         }
     };
-    if waited.is_err() {
+    if timed_out {
+        tree.kill(&mut child);
+    } else if waited.is_err() {
         let _ = child.kill();
         let _ = child.wait();
     }

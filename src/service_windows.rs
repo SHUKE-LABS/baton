@@ -51,7 +51,7 @@ type RunningTask = SharedRunningTask<WindowsServicePlatform>;
 #[cfg(test)]
 type TaskTick = task_tick::TaskTick;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FALSE, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_MORE_DATA, FALSE, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -59,8 +59,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JobObjectBasicAccountingInformation, OpenJobObjectW, QueryInformationJobObject,
-    TerminateJobObject,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, OpenJobObjectW,
+    QueryInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
 use windows_sys::Win32::System::Threading::{
@@ -74,7 +74,7 @@ use windows_sys::Win32::System::Threading::{
 /// closes only after `ActiveProcesses == 0`. `name` is the durable job name
 /// a [`TaskRecord`] persists so a later `baton service run` can rehydrate
 /// the handle via [`open_job`].
-pub(super) struct JobHandle {
+pub(crate) struct JobHandle {
     handle: HANDLE,
     name: String,
 }
@@ -100,7 +100,7 @@ fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub(super) fn fresh_job_name(kind: &str) -> String {
+pub(crate) fn fresh_job_name(kind: &str) -> String {
     format!(
         r"Local\baton-{kind}-{}-{}-{}",
         std::process::id(),
@@ -109,7 +109,7 @@ pub(super) fn fresh_job_name(kind: &str) -> String {
     )
 }
 
-pub(super) fn create_job(name: &str, inheritable: bool) -> Result<JobHandle> {
+pub(crate) fn create_job(name: &str, inheritable: bool) -> Result<JobHandle> {
     let name_owned = name.to_string();
     let name = wide_null(name);
     let mut attributes = SECURITY_ATTRIBUTES {
@@ -178,11 +178,11 @@ fn assign_job_to_process(job: &JobHandle, process: HANDLE) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn assign_job_to_child(job: &JobHandle, child: &Child) -> Result<()> {
+pub(crate) fn assign_job_to_child(job: &JobHandle, child: &Child) -> Result<()> {
     assign_job_to_process(job, child.as_raw_handle() as HANDLE)
 }
 
-pub(super) fn active_job_processes(job: &JobHandle) -> Result<u32> {
+pub(crate) fn active_job_processes(job: &JobHandle) -> Result<u32> {
     let mut info = std::mem::MaybeUninit::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>::zeroed();
     // SAFETY: `info` points to writable storage of the exact structure
     // requested by `JobObjectBasicAccountingInformation`.
@@ -205,7 +205,46 @@ pub(super) fn active_job_processes(job: &JobHandle) -> Result<u32> {
     Ok(unsafe { info.assume_init() }.ActiveProcesses)
 }
 
-pub(super) fn terminate_job(job: &JobHandle) -> Result<()> {
+/// The PIDs of the processes active in `job`, at most the first 64.
+pub(crate) fn job_process_ids(job: &JobHandle) -> Result<Vec<u32>> {
+    const CAPACITY: usize = 64;
+    /// `JOBOBJECT_BASIC_PROCESS_ID_LIST` with room for more than one PID.
+    #[repr(C)]
+    struct ProcessIds {
+        assigned: u32,
+        listed: u32,
+        pids: [usize; CAPACITY],
+    }
+    let mut ids = ProcessIds {
+        assigned: 0,
+        listed: 0,
+        pids: [0; CAPACITY],
+    };
+    // SAFETY: `ids` is writable storage laid out as
+    // `JobObjectBasicProcessIdList` requires, and its true size is passed.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job.raw(),
+            JobObjectBasicProcessIdList,
+            (&raw mut ids).cast(),
+            std::mem::size_of::<ProcessIds>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == FALSE {
+        let error = std::io::Error::last_os_error();
+        // More processes than fit: the first ones are still listed.
+        if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+            return Err(BatonError::Io(format!(
+                "could not list Windows Job Object processes: {error}"
+            )));
+        }
+    }
+    let listed = (ids.listed as usize).min(CAPACITY);
+    Ok(ids.pids[..listed].iter().map(|&pid| pid as u32).collect())
+}
+
+pub(crate) fn terminate_job(job: &JobHandle) -> Result<()> {
     // SAFETY: `job` owns a valid handle and the exit code is arbitrary but
     // valid for TerminateJobObject.
     if unsafe { TerminateJobObject(job.raw(), 1) } == FALSE {
@@ -596,7 +635,7 @@ pub(super) fn spawn_serve_child(spec: &SessionSpec, job_name: &str) -> Result<Ch
         .map_err(|err| BatonError::Io(format!("could not spawn baton serve: {err}")))
 }
 
-pub(super) fn resume_initial_thread(pid: u32) -> Result<()> {
+pub(crate) fn resume_initial_thread(pid: u32) -> Result<()> {
     // SAFETY: the snapshot flags and process id are valid; the returned
     // snapshot is closed on every exit path below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
