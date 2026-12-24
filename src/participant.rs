@@ -2541,11 +2541,15 @@ mod tests {
     /// oversized body nor exits times out on schedule. `; :` keeps the shell
     /// from exec'ing `sleep`, so killing the shell leaves a grandchild holding
     /// every pipe.
+    ///
+    /// The limit is far above the 1.5 s deadline because off Linux the kill
+    /// runs `ps`, which can wait seconds for the test-only fork lock. It only
+    /// has to stay below the agent's `sleep`.
     #[test]
     fn external_agent_deadline_covers_a_blocked_stdin_write() {
         let dir = TempDir::new("ext-unread-timeout");
         let participant = external_agent(
-            "echo > started; sleep 30; :",
+            "echo > started; sleep 60; :",
             &dir.path,
             Duration::from_millis(1500),
         );
@@ -2559,10 +2563,7 @@ mod tests {
             "body names the timeout: {}",
             response.body
         );
-        assert!(
-            elapsed < Duration::from_millis(3500),
-            "too slow: {elapsed:?}"
-        );
+        assert!(elapsed < Duration::from_secs(30), "too slow: {elapsed:?}");
     }
 
     /// An agent may ignore its stdin: the resulting broken pipe is not an

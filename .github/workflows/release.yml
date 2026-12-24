@@ -88,8 +88,9 @@ jobs:
           # The organization's own Macs: GitHub can leave a macOS job queued
           # until it gives up, and publish needs every row. This repository is
           # public, so no job that a pull_request can start may use these
-          # runners. They are persistent and have no gh or jq.
-          - runner: [self-hosted, macOS, X64]
+          # runners. They are persistent and have no gh or jq. The x86_64 build
+          # is cross-compiled on Apple silicon and verified through Rosetta.
+          - runner: [self-hosted, macOS, ARM64]
             target: x86_64-apple-darwin
             archive: tar.gz
           - runner: [self-hosted, macOS, ARM64]
