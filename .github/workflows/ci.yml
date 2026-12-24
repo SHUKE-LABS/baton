@@ -23,7 +23,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Intel macOS on purpose: GitHub can leave a job for its arm64 macOS
+        # image queued until it gives up, and a pull request job may not use the
+        # organization's own arm64 Mac (see release.yml).
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -40,7 +43,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Validate macOS LaunchAgent
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: plutil -lint packaging/launchd/baton.plist
 
       - name: Clippy
