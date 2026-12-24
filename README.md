@@ -277,7 +277,7 @@ baton pick --control /path/to/service-control
 
 The default control directory is the same per-user service directory used by
 `baton service` (`$BATON_HOME/service`, or `$HOME/.baton/service`). Use
-`↑`/`↓` or `j`/`k` to select a role, `Enter` to view its bounded log tail,
+`↑`/`↓` or `j`/`k` to select a session, `Enter` to view its bounded log tail,
 `m` to compose an operator message, `Enter` to send it, and `Esc` to cancel
 composition or return to the list. `q` quits outside composition, `Ctrl-C` or
 `Ctrl-Q` always quits, and inside composition `q` is ordinary message text.
@@ -286,11 +286,14 @@ composition or return to the list. `q` quits outside composition, `Ctrl-C` or
 service processes, stale claims, missing mailbox daemons, and a non-zero worker
 error streak.
 
+A session without a role is listed by its inbox path, and its tail shows the
+newest messages in its mailbox.
+
 The picker reads service records, mailbox state, role JSONL trails, saved agent
 diagnostics, and (on Unix) service stderr. It watches those paths with the
 platform's native filesystem watcher and also refreshes every 5 s, so a dead
 session shows as `failed` without a key press; composing a
-message is the explicit exception and enqueues it through the selected role's
+message is the explicit exception and enqueues it through the selected session's
 live mailbox. Missing or torn log tails are shown as available, and Windows
 simply omits the Unix-only service-stderr source. Running it from inside a
 Linux PID-isolated session is refused because that namespace cannot reliably

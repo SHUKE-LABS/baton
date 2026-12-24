@@ -177,7 +177,7 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
-/// A service running one idle `reviewer` session. The service is torn down
+/// A service running one idle session. The service is torn down
 /// before its files are removed.
 struct LiveSession {
     service: ServiceGuard,
@@ -186,7 +186,7 @@ struct LiveSession {
 }
 
 impl LiveSession {
-    fn start(tag: &str) -> Self {
+    fn start(tag: &str, role: Option<&str>) -> Self {
         let root = TempDir::new(tag);
         let exe = PathBuf::from(env!("CARGO_BIN_EXE_baton"));
         let home = root.path.join("home");
@@ -233,9 +233,8 @@ impl LiveSession {
                 "20",
                 "--agent-cmd",
                 stub.to_str().expect("utf-8 stub path"),
-                "--role",
-                "reviewer",
             ])
+            .args(role.into_iter().flat_map(|role| ["--role", role]))
             .env_clear()
             .env("BATON_HOME", &home)
             .env("BATON_PICK_CAPTURE", &captured)
@@ -250,6 +249,17 @@ impl LiveSession {
         assert!(!id.is_empty(), "service start returned a session id");
         wait_for_live_session(&exe, &home, &control, &inbox, &id);
         Self { service, root, id }
+    }
+
+    fn pick(&self) -> PtySession {
+        let mut command = Command::new(&self.service.exe);
+        command
+            .args(["pick", "--control"])
+            .arg(&self.service.control)
+            .env_clear()
+            .env("BATON_HOME", &self.service.home)
+            .env("TERM", "xterm-256color");
+        PtySession::spawn(command, 110, 24)
     }
 
     fn pid(&self) -> libc::pid_t {
@@ -269,15 +279,8 @@ impl LiveSession {
 
 #[test]
 fn killed_session_turns_failed_without_a_key_press() {
-    let session = LiveSession::start("killed-session");
-    let mut command = Command::new(&session.service.exe);
-    command
-        .args(["pick", "--control"])
-        .arg(&session.service.control)
-        .env_clear()
-        .env("BATON_HOME", &session.service.home)
-        .env("TERM", "xterm-256color");
-    let mut picker = PtySession::spawn(command, 110, 24);
+    let session = LiveSession::start("killed-session", Some("reviewer"));
+    let mut picker = session.pick();
     let shows = |state: &'static str| {
         move |screen: &vt100::Screen| {
             let row = screen_rows(screen).swap_remove(3);
@@ -301,7 +304,7 @@ fn killed_session_turns_failed_without_a_key_press() {
 
 #[test]
 fn picker_message_reaches_the_live_stub_participant() {
-    let mut session = LiveSession::start("send-integration");
+    let mut session = LiveSession::start("send-integration", Some("reviewer"));
     let captured = session.root.path.join("received-body");
     let transcript = session.root.path.join("picker-transcript");
 
@@ -353,4 +356,43 @@ fn picker_message_reaches_the_live_stub_participant() {
         fs::read_to_string(&captured).expect("stub captured the next turn body"),
         "hello qjk"
     );
+}
+
+#[test]
+fn role_less_session_receives_a_message_and_shows_the_exchange() {
+    let session = LiveSession::start("role-less-send", None);
+    let mut picker = session.pick();
+    // The end of the label, which is what a long path keeps.
+    let label = format!("role-less-send-{}", std::process::id());
+    picker.wait_for("live session", |screen| {
+        let row = screen_rows(screen).swap_remove(3);
+        if row.starts_with("> [idle  ] ") && row.contains(&format!("{label} ")) {
+            Ok(())
+        } else {
+            Err(format!("no idle session called {label}: {row:?}"))
+        }
+    });
+    picker.send("\rmhello there\r");
+    picker.wait_for("request and reply", |screen| {
+        let rows = screen_rows(screen);
+        let shown = |start: &str| rows.iter().any(|row| row.starts_with(start));
+        if shown("status: sent ") && shown("  > hello there") && shown("  < stub reply") {
+            Ok(())
+        } else {
+            Err("the exchange is not in the tail".to_string())
+        }
+    });
+    picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
+
+    let captured = fs::read_to_string(session.root.path.join("received-body"));
+    assert_eq!(captured.expect("stub captured the body"), "hello there");
+    let requests = fs::read_dir(session.root.path.join("inbox/done"))
+        .expect("list done requests")
+        .map(|entry| fs::read(entry.expect("done entry").path()).expect("read request"))
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 1);
+    let request: serde_json::Value = serde_json::from_slice(&requests[0]).expect("request is JSON");
+    assert_eq!(request["from"], "operator");
+    assert_eq!(request["origin"], "operator");
 }

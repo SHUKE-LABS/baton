@@ -57,7 +57,11 @@ impl Fixture {
     }
 
     fn add_session(&self, id: &str, role: Option<&str>) {
-        let inbox = self.root.join(id).join("inbox");
+        self.add_session_at(id, role, &self.root.join(id));
+    }
+
+    fn add_session_at(&self, id: &str, role: Option<&str>, mailbox: &Path) {
+        let inbox = mailbox.join("inbox");
         for child in ["pending", "claimed", "done"] {
             fs::create_dir_all(inbox.join(child)).expect("create mailbox");
         }
@@ -71,7 +75,7 @@ impl Fixture {
             "spec": {
                 "schema": "baton.session-spec/v1",
                 "inbox": inbox,
-                "outbox": self.root.join(id).join("outbox"),
+                "outbox": mailbox.join("outbox"),
                 "agent_cmd": "agent",
                 "role": role,
             },
@@ -129,8 +133,19 @@ fn wait_for_layout(picker: &mut PtySession, what: &str, expected: &[&str]) {
     });
 }
 
-fn check_every_screen(cols: u16, rows: u16) {
+/// `path` as a label of at most `max` cells.
+fn cut_label(path: &Path, max: usize) -> String {
+    let path = path.display().to_string();
+    match path.len().checked_sub(max) {
+        None | Some(0) => path,
+        Some(over) => format!("…{}", &path[over + 1..]),
+    }
+}
+
+/// `label_width` is what the list leaves for a label at `cols` columns.
+fn check_every_screen(cols: u16, rows: u16, label_width: usize) {
     let fixture = Fixture::new(&format!("{cols}x{rows}"));
+    let role_less = cut_label(&fixture.root.join("svc-a"), label_width);
     let mut picker = fixture.pick(cols, rows);
 
     let control = visible(&fixture.control());
@@ -139,7 +154,7 @@ fn check_every_screen(cols: u16, rows: u16) {
             format!("{TITLE}managed sessions"),
             control.clone(),
             String::new(),
-            format!("{} [failed] (role-less) ", marks[0]),
+            format!("{} [failed] {role_less} ", marks[0]),
             format!("{} [failed] reviewer ", marks[1]),
             format!("{} [failed] writer ", marks[2]),
             String::new(),
@@ -203,12 +218,12 @@ fn check_every_screen(cols: u16, rows: u16) {
 
 #[test]
 fn every_screen_keeps_one_line_per_row_at_110_columns() {
-    check_every_screen(110, 24);
+    check_every_screen(110, 24, 55);
 }
 
 #[test]
 fn every_screen_keeps_one_line_per_row_at_40_columns() {
-    check_every_screen(40, 24);
+    check_every_screen(40, 24, 20);
 }
 
 #[test]
@@ -321,6 +336,65 @@ fn refreshes_keep_the_operator_state_and_show_their_errors() {
             Err("reviewer is not selected".to_string())
         }
     });
+    picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
+}
+
+#[test]
+fn role_less_sessions_are_told_apart_by_their_inbox_path() {
+    let fixture = Fixture::new("teams");
+    // Too long for the row, and with an id as long as the service makes them.
+    let base = fixture.root.join("a-long-directory-name".repeat(4));
+    for team in ["team_a", "team_b"] {
+        let id = format!("svc-1439257-1788573404-{team}");
+        fixture.add_session_at(&id, None, &base.join(team).join("baton-mbox/dev"));
+    }
+    let mut picker = fixture.pick(110, 24);
+    picker.wait_for("labelled list", |screen| {
+        let rows = screen_rows(screen);
+        for end in ["/team_a/baton-mbox/dev ", "/team_b/baton-mbox/dev "] {
+            if !rows.iter().any(|row| row.contains(end)) {
+                return Err(format!("no label ends in {end:?}"));
+            }
+        }
+        if !rows.iter().any(|row| row.contains("[failed] reviewer ")) {
+            return Err("the role is not shown".to_string());
+        }
+        Ok(())
+    });
+    picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
+}
+
+#[test]
+fn message_to_a_dead_role_less_session_shows_an_error() {
+    let fixture = Fixture::new("dead-send");
+    let mut picker = fixture.pick(110, 24);
+    let wait_for_list = |picker: &mut PtySession, what: &str| {
+        picker.wait_for(what, |screen| {
+            let row = screen_rows(screen).swap_remove(3);
+            if row.starts_with("> [failed] ") && row.contains("/svc-a ") {
+                Ok(())
+            } else {
+                Err(format!("svc-a is not selected in the list: {row:?}"))
+            }
+        });
+    };
+    wait_for_list(&mut picker, "list");
+    picker.send("\rmhello\r");
+    picker.wait_for("send error", |screen| {
+        let error = "status: send failed: ";
+        if screen_rows(screen).iter().any(|row| row.starts_with(error)) {
+            Ok(())
+        } else {
+            Err("no send error".to_string())
+        }
+    });
+    let pending = fixture.root.join("svc-a/inbox/pending");
+    let queued = fs::read_dir(pending).expect("list pending").count();
+    assert_eq!(queued, 0, "the message was queued");
+    picker.send("\u{1b}");
+    wait_for_list(&mut picker, "list after the error");
     picker.send("q");
     assert!(picker.wait_for_exit().success(), "picker failed");
 }

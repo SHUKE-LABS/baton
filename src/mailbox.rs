@@ -886,9 +886,17 @@ fn serialize(envelope: &MessageEnvelope) -> Result<String> {
         .map_err(|err| BatonError::Io(format!("could not serialize envelope: {err}")))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread called [`read_envelope`].
+    pub(crate) static ENVELOPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reads and parses one envelope file. Bad content — malformed JSON or invalid
 /// UTF-8 — is a [`BatonError::Decode`]; a failed read is a [`BatonError::Io`].
-fn read_envelope(path: &Path) -> Result<MessageEnvelope> {
+pub(crate) fn read_envelope(path: &Path) -> Result<MessageEnvelope> {
+    #[cfg(test)]
+    ENVELOPE_READS.set(ENVELOPE_READS.get() + 1);
     let data = fs::read_to_string(path).map_err(|err| match err.kind() {
         std::io::ErrorKind::InvalidData => {
             BatonError::Decode(format!("malformed envelope in {path:?}: {err}"))
