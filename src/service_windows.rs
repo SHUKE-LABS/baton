@@ -736,8 +736,9 @@ pub(super) fn record_job_available(name: Option<&str>) -> bool {
     name.is_some() && job_name_resolves(name)
 }
 
-/// Every call site invokes this only after the recorded PID has already
-/// been corroborated gone (`ProbeResult::Gone`). `open_job`'s `Ok(None)`
+/// Every call site invokes this only after the recorded process has already
+/// been corroborated gone (no such PID, or a PID reused by a process with
+/// another creation key). `open_job`'s `Ok(None)`
 /// means the name was confirmed not to resolve (ERROR_FILE_NOT_FOUND /
 /// ERROR_PATH_NOT_FOUND): the whole tracked tree, including the last handle
 /// that kept the object alive, has exited, so the object was destroyed —
@@ -861,6 +862,11 @@ pub(super) fn spawn_start_key_ok(
 /// Judges a record by its PID probe, its recorded creation key, and its Job
 /// Object. `job` probes the job and runs only when the PID does not decide;
 /// `None` means there is no Job Object to ask.
+///
+/// A different creation key on a live PID proves that the recorded process
+/// is gone and Windows reused its PID, so the job then decides. With no job
+/// to ask, nothing accounts for descendants and the record stays
+/// `Unresolved`.
 fn classify_record(
     process: ProbeResult<String>,
     started_at: Option<&str>,
@@ -870,7 +876,10 @@ fn classify_record(
         ProbeResult::Gone => job.map_or(Liveness::Dead, |probe| probe()),
         ProbeResult::Unreadable => Liveness::Unresolved,
         ProbeResult::Present(current) if started_at == Some(current.as_str()) => Liveness::Live,
-        ProbeResult::Present(_) => Liveness::Unresolved,
+        ProbeResult::Present(_) => match (started_at, job) {
+            (Some(_), Some(probe)) => probe(),
+            _ => Liveness::Unresolved,
+        },
     }
 }
 
