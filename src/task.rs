@@ -218,7 +218,9 @@ pub struct TaskRecord {
     /// OS pid of the task's process-group leader.
     pub pid: u32,
     /// Linux `/proc/<pid>/stat` starttime field, corroborating `pid` against
-    /// reuse; `None` where it could not be read (non-Linux Unix).
+    /// reuse; `None` where it could not be read (non-Linux Unix). A command
+    /// that exited before this could be read has `exited-before-probe` here
+    /// and `0` in `start_epoch_secs`, which match no process.
     pub started_at: Option<String>,
     /// Canonical Unix epoch seconds parsed from macOS `ps lstart`; its
     /// presence marks a post-upgrade record that can use the epoch fast path.

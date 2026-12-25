@@ -308,7 +308,7 @@ enum ProbeResult<T> {
 /// durable name remains paired with the handle because a restarted service
 /// reopens the name while an in-process tracker uses the handle directly.
 #[allow(dead_code)]
-struct WindowsProcessOwner {
+pub(super) struct WindowsProcessOwner {
     job: JobHandle,
     name: String,
 }
@@ -318,7 +318,7 @@ struct WindowsProcessOwner {
 /// the [`REHYDRATED_LIVENESS_CACHE_MS`] window unless a force refresh is
 /// requested, mirroring Unix's rehydrated liveness cache.
 #[derive(Default)]
-struct WindowsTaskLivenessCache {
+pub(super) struct WindowsTaskLivenessCache {
     sample: Option<(u64, Liveness, Instant)>,
 }
 
@@ -343,7 +343,7 @@ fn task_liveness_probe_count() -> u64 {
 }
 
 #[allow(dead_code)]
-struct WindowsServicePlatform;
+pub(super) struct WindowsServicePlatform;
 
 #[allow(dead_code)]
 impl ServicePlatform for WindowsServicePlatform {

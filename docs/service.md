@@ -553,7 +553,14 @@ baton task cancel [--control <dir>] --task <id>
   task-start response carrying `error` instead of a task id, so a command that
   cannot spawn fails immediately with its real reason rather than as a
   ten-second await timeout. No durable task record survives such a failure,
-  and a command that never started leaves no log directory behind either.
+  and a refused start leaves no log directory behind either.
+  A command that exits at once is not such a failure, even when it is gone
+  before `run` can read its start identity: the client gets a task id, and the
+  terminal record and callback carry the real exit code. Its record then holds
+  `started_at: "exited-before-probe"` and `start_epoch_secs: 0`, which match no
+  process, so a restarted `run` never signals whatever holds that PID later.
+  Only a command that is still alive with no readable identity is killed and
+  refused.
   While waiting for the response, the submitting client probes the control
   lock. If `run` releases that lock before answering, the client takes the
   short-lived admission lock, re-checks for a response, writes a durable
