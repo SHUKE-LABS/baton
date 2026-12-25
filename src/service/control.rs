@@ -45,6 +45,8 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -970,8 +972,72 @@ fn last_stderr_line(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Error text for a `serve` that exited before its start was answered.
+fn startup_exit_error(status: ExitStatus, last_stderr: Option<String>) -> String {
+    let error = format!("baton serve exited during startup ({status})");
+    match last_stderr {
+        Some(line) => format!("{error}: {line}"),
+        None => error,
+    }
+}
+
+/// Error text for a live `serve` whose start identity cannot be read.
+fn uncorroborated_error(pid: u32) -> String {
+    format!(
+        "baton serve (pid {pid}) could not be corroborated right after spawn; treating as a spawn failure"
+    )
+}
+
+/// Kills and reaps a just-spawned `serve` whose start identity cannot be
+/// read. Returns the exit status if it had already ended by itself.
+///
+/// A process that is exiting can be unreadable shortly before it can be
+/// waited for. So a status from after the kill also counts as its own, unless
+/// it is the kill itself.
+#[cfg(unix)]
+fn end_unidentified(child: &mut Child) -> Option<ExitStatus> {
+    if let Ok(Some(status)) = child.try_wait() {
+        return Some(status);
+    }
+    let _ = signal_group(child.id(), libc::SIGKILL);
+    child
+        .wait()
+        .ok()
+        .filter(|status| status.signal() != Some(libc::SIGKILL))
+}
+
+/// Kills and reaps a just-spawned `serve` whose start identity cannot be
+/// read. Returns the exit status if it had already ended by itself.
+///
+/// The identity probe reports a process gone only once its handle is
+/// signaled, so `try_wait` already sees that exit.
+#[cfg(windows)]
+fn end_unidentified(child: &mut Child, job: &JobHandle) -> Option<ExitStatus> {
+    let exited = child.try_wait().ok().flatten();
+    let _ = terminate_job(job);
+    let _ = child.wait();
+    exited
+}
+
+/// Answers a start request; see [`handle_start_request_with`].
+pub(super) fn handle_start_request(
+    control: &Path,
+    request_id: &str,
+    spec_path: &Path,
+    isolation: &super::SessionIsolation,
+) -> Result<Option<(SessionRecord, SessionHandle)>> {
+    handle_start_request_with(
+        control,
+        request_id,
+        spec_path,
+        isolation,
+        recorded_start_identity,
+    )
+}
+
 /// Spawns the requested session, persists its [`SessionRecord`], watches its
-/// startup, and answers the request with its session id.
+/// startup, and answers the request with its session id. `start_identity`
+/// reads the start identity of the spawned PID.
 ///
 /// An admission failure after the request is claimed — an inbox already
 /// served, a spawn failure, a post-spawn corroboration failure, a record-write
@@ -979,11 +1045,12 @@ fn last_stderr_line(path: &Path) -> Option<String> {
 /// reported as `Ok(None)`; only a failure to deliver a response at all is
 /// propagated as `Err`.
 #[cfg(unix)]
-pub(super) fn handle_start_request(
+pub(super) fn handle_start_request_with(
     control: &Path,
     request_id: &str,
     spec_path: &Path,
     isolation: &super::SessionIsolation,
+    start_identity: impl FnOnce(u32) -> (Option<String>, Option<i64>),
 ) -> Result<Option<(SessionRecord, SessionHandle)>> {
     let data = fs::read_to_string(spec_path)
         .map_err(|err| BatonError::Io(format!("could not read {spec_path:?}: {err}")))?;
@@ -1018,23 +1085,19 @@ pub(super) fn handle_start_request(
         }
     };
     let pid = child.id();
-    let (started_at, start_epoch_secs) = recorded_start_identity(pid);
+    let (started_at, start_epoch_secs) = start_identity(pid);
     // Everything below this point must kill+reap `child` before
     // returning: once this function stops tracking it, nothing else ever
     // does (it isn't inserted into `Run`'s `children` map, and `Drop` for
     // `std::process::Child` does not kill), so leaving it running here
     // would leak a live, unrecorded, unreapable `serve` process.
     if !spawn_start_key_ok(&started_at, &start_epoch_secs) {
-        let _ = signal_group(pid, libc::SIGKILL);
-        let _ = child.wait();
+        let error = match end_unidentified(&mut child) {
+            Some(status) => startup_exit_error(status, last_stderr_line(&stderr_path)),
+            None => uncorroborated_error(pid),
+        };
         let _ = fs::remove_dir_all(&log_dir);
-        return reject_start_request(
-            control,
-            request_id,
-            format!(
-                "baton serve (pid {pid}) could not be corroborated right after spawn; treating as a spawn failure"
-            ),
-        );
+        return reject_start_request(control, request_id, error);
     }
     let record = SessionRecord {
         id: session_id,
@@ -1053,11 +1116,7 @@ pub(super) fn handle_start_request(
     // The record is already durable here, so a supervisor crash during the
     // wait leaves no untracked process.
     if let Some(status) = startup_exit(&mut child, &record.spec.inbox) {
-        let mut error = format!("baton serve exited during startup ({status})");
-        if let Some(line) = last_stderr_line(&stderr_path) {
-            error.push_str(": ");
-            error.push_str(&line);
-        }
+        let error = startup_exit_error(status, last_stderr_line(&stderr_path));
         let _ = remove_session_record(control, &record.id);
         let _ = fs::remove_dir_all(&log_dir);
         return reject_start_request(control, request_id, error);
@@ -1081,7 +1140,8 @@ pub(super) fn handle_start_request(
 }
 
 /// Spawns the requested session, persists its [`SessionRecord`], watches its
-/// startup, and answers the request with its session id.
+/// startup, and answers the request with its session id. `start_identity`
+/// reads the start identity of the spawned PID.
 ///
 /// An admission failure after the request is claimed — an inbox already
 /// served, a job/spawn failure, a post-spawn corroboration failure, a
@@ -1089,11 +1149,12 @@ pub(super) fn handle_start_request(
 /// reported as `Ok(None)`; only a failure to deliver a response at all is
 /// propagated as `Err`.
 #[cfg(windows)]
-pub(super) fn handle_start_request(
+pub(super) fn handle_start_request_with(
     control: &Path,
     request_id: &str,
     spec_path: &Path,
     _isolation: &super::SessionIsolation,
+    start_identity: impl FnOnce(u32) -> (Option<String>, Option<i64>),
 ) -> Result<Option<(SessionRecord, SessionHandle)>> {
     let data = fs::read_to_string(spec_path)
         .map_err(|err| BatonError::Io(format!("could not read {spec_path:?}: {err}")))?;
@@ -1136,22 +1197,18 @@ pub(super) fn handle_start_request(
         return reject_start_request(control, request_id, admission::admission_error_text(&err));
     }
     let pid = child.id();
-    let (started_at, start_epoch_secs) = recorded_start_identity(pid);
+    let (started_at, start_epoch_secs) = start_identity(pid);
     // Everything below this point must kill+reap `child` before
     // returning: once this function stops tracking it, nothing else ever
     // does (it isn't inserted into `Run`'s `children` map, and `Drop` for
     // `std::process::Child` does not kill), so leaving it running here
     // would leak a live, unrecorded, unreapable `serve` process.
     if !spawn_start_key_ok(&started_at, &start_epoch_secs) {
-        let _ = terminate_job(&job);
-        let _ = child.wait();
-        return reject_start_request(
-            control,
-            request_id,
-            format!(
-                "baton serve (pid {pid}) could not be corroborated right after spawn; treating as a spawn failure"
-            ),
-        );
+        let error = match end_unidentified(&mut child, &job) {
+            Some(status) => startup_exit_error(status, None),
+            None => uncorroborated_error(pid),
+        };
+        return reject_start_request(control, request_id, error);
     }
     let record = SessionRecord {
         id: fresh_session_id(),
@@ -1171,11 +1228,7 @@ pub(super) fn handle_start_request(
     if let Some(status) = startup_exit(&mut child, &record.spec.inbox) {
         let _ = terminate_job(&job);
         let _ = remove_session_record(control, &record.id);
-        return reject_start_request(
-            control,
-            request_id,
-            format!("baton serve exited during startup ({status})"),
-        );
+        return reject_start_request(control, request_id, startup_exit_error(status, None));
     }
     let respond = write_start_response(
         control,

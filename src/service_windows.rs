@@ -2,9 +2,10 @@
 use super::control::{
     ADMISSION_LOCK_FILE, AdmissionGuard, CleanupDisposition, ControlLiveness, KILL_GRACE_MS,
     STOP_GRACE_MS, SessionStopGuard, SessionStopMarker, TASK_CONFIRM_READS, TASK_FULL_LISTINGS,
-    TASK_NEW_ID_PARSES, acquire_control_lock, execute_teardown_with_timeout, probe_control,
-    reap_session_tasks_with_wait, rehydrate_sessions, request_task_cancel_sentinel,
-    rescan_owned_tasks, stop_session_record_with_wait, wait_for_control_release_with_timeout,
+    TASK_NEW_ID_PARSES, acquire_control_lock, execute_teardown_with_timeout,
+    handle_start_request_with, probe_control, reap_session_tasks_with_wait, rehydrate_sessions,
+    request_task_cancel_sentinel, rescan_owned_tasks, stop_session_record_with_wait,
+    wait_for_control_release_with_timeout,
 };
 use super::control::{
     POLL_INTERVAL_MS, acquire_admission_lock, current_baton_exe, execute_outcome, execute_status,
@@ -14,9 +15,10 @@ use super::control::{
 use super::records::SessionRecord;
 #[cfg(test)]
 use super::records::{
-    TaskStartResponse, list_session_records, list_task_records, mark_task_start_ack,
-    read_session_record, remove_task_record, session_record_path, task_logs_dir, task_record_path,
-    task_start_ack_exists, task_start_response_path, write_session_record,
+    StartResponse, TaskStartResponse, list_session_records, list_task_records, mark_task_start_ack,
+    read_session_record, remove_task_record, responses_dir, session_record_path, sessions_dir,
+    task_logs_dir, task_record_path, task_start_ack_exists, task_start_response_path,
+    write_session_record,
 };
 #[cfg(test)]
 use super::records::{read_task_record, write_task_record};
@@ -1186,6 +1188,95 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create test control directory");
         path
+    }
+
+    /// Runs one start request whose start identity is read by
+    /// `start_identity`, checks that it is refused and leaves no session
+    /// record, and returns the error. The child is this test binary, which
+    /// exits because it rejects the `serve` options.
+    fn refused_start_error(
+        control: &Path,
+        request_id: &str,
+        start_identity: impl FnOnce(u32) -> (Option<String>, Option<i64>),
+    ) -> String {
+        let spec_path = control.join("session-request.json");
+        let spec = SessionSpec {
+            inbox: control.join("in").display().to_string(),
+            outbox: control.join("out").display().to_string(),
+            agent_cmd: Some("cmd.exe".to_string()),
+            ..session_spec()
+        };
+        fs::write(
+            &spec_path,
+            serde_json::to_string(&spec).expect("serialize session spec"),
+        )
+        .expect("write session spec");
+
+        let outcome = handle_start_request_with(
+            control,
+            request_id,
+            &spec_path,
+            &SessionIsolation::Unavailable,
+            start_identity,
+        )
+        .expect("a refused start is a handled response");
+        assert!(outcome.is_none(), "a refused start returns no session");
+        let entries = fs::read_dir(sessions_dir(control)).map_or(0, |entries| entries.count());
+        assert_eq!(entries, 0, "a refused start leaves no session record");
+
+        let response_path = responses_dir(control).join(mailbox::file_name(request_id));
+        let response: StartResponse =
+            serde_json::from_str(&fs::read_to_string(response_path).expect("start response"))
+                .expect("decode start response");
+        assert!(response.session_id.is_none());
+        response.error.expect("the response carries an error")
+    }
+
+    /// Issue #471: a `serve` that exits before its start identity is read is
+    /// refused with its exit status.
+    #[test]
+    fn start_request_reports_an_exit_before_the_identity_read() {
+        let _guard = serialize_forks_and_locks();
+        let control = temp_control("session-exits-unidentified");
+        let error = refused_start_error(&control, "exited", |pid| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let identity = recorded_start_identity(pid);
+                if identity.0.is_none() {
+                    return identity;
+                }
+                assert!(Instant::now() < deadline, "the child exits");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        assert_eq!(error, "baton serve exited during startup (exit code: 101)");
+        let _ = fs::remove_dir_all(control);
+    }
+
+    /// Issue #471: a live `serve` with no readable start identity is killed
+    /// and refused as uncorroborated.
+    #[test]
+    fn start_request_ends_a_live_child_without_an_identity() {
+        let _guard = serialize_forks_and_locks();
+        let control = temp_control("session-live-unidentified");
+        // The child can exit before the handler checks it; then try again.
+        let refused_live = (0..20).any(|attempt| {
+            let child = std::cell::RefCell::new((0, None));
+            let error = refused_start_error(&control, &format!("live-{attempt}"), |pid| {
+                *child.borrow_mut() = (pid, recorded_start_identity(pid).0);
+                (None, None)
+            });
+            let (pid, key) = child.into_inner();
+            // Windows can reuse the PID, so compare the creation key too.
+            let now = recorded_start_identity(pid).0;
+            assert!(now.is_none() || now != key, "the child is gone");
+            error
+                == format!(
+                    "baton serve (pid {pid}) could not be corroborated right after spawn; treating as a spawn failure"
+                )
+        });
+        assert!(refused_live, "no child was refused while it was alive");
+        let _ = fs::remove_dir_all(control);
     }
 
     /// A single corrupt session record is skipped with a warning; the
