@@ -3,14 +3,15 @@ use super::control::{
     ADMISSION_LOCK_FILE, AdmissionGuard, CleanupDisposition, ControlLiveness, KILL_GRACE_MS,
     STOP_GRACE_MS, SessionStopGuard, SessionStopMarker, TASK_CONFIRM_READS, TASK_FULL_LISTINGS,
     TASK_NEW_ID_PARSES, acquire_control_lock, execute_teardown_with_timeout,
-    handle_start_request_with, probe_control, reap_session_tasks_with_wait, rehydrate_sessions,
-    request_task_cancel_sentinel, rescan_owned_tasks, stop_session_record_with_wait,
-    wait_for_control_release_with_timeout,
+    handle_start_request_with, probe_control, prune_dead_sessions, reap_session_tasks_with_wait,
+    rehydrate_sessions, request_task_cancel_sentinel, rescan_owned_tasks,
+    stop_session_record_with_wait, wait_for_control_release_with_timeout,
 };
 use super::control::{
-    POLL_INTERVAL_MS, acquire_admission_lock, current_baton_exe, execute_outcome, execute_status,
-    execute_stop, execute_task_cancel, execute_task_status, execute_teardown, io_err,
-    is_session_alive, run_service, serve_argv, submit_start_request, submit_task_start_request,
+    DEFAULT_SESSION_RETENTION_MS, POLL_INTERVAL_MS, acquire_admission_lock, current_baton_exe,
+    execute_outcome, execute_status, execute_stop, execute_task_cancel, execute_task_status,
+    execute_teardown, io_err, is_session_alive, run_service, serve_argv, submit_start_request,
+    submit_task_start_request,
 };
 use super::records::SessionRecord;
 #[cfg(test)]
@@ -558,11 +559,18 @@ pub(super) fn dispatch(cmd: ServiceCommand, pretty: bool, mut out: impl Write) -
         ServiceCommand::Run {
             control,
             task_retention_ms,
+            session_retention_ms,
         } => {
             let control = crate::roles::resolve_control_dir(control)?;
             let task_retention_ms =
                 task_retention_ms.unwrap_or(task_tick::DEFAULT_TASK_RETENTION_MS);
-            run_service::<WindowsServicePlatform>(&control, task_retention_ms, out)
+            let session_retention_ms = session_retention_ms.unwrap_or(DEFAULT_SESSION_RETENTION_MS);
+            run_service::<WindowsServicePlatform>(
+                &control,
+                task_retention_ms,
+                session_retention_ms,
+                out,
+            )
         }
         ServiceCommand::Start { control, spec } => {
             let control = crate::roles::resolve_control_dir(control)?;
@@ -3063,6 +3071,52 @@ mod tests {
                 .is_some(),
             "the record is kept"
         );
+        drop(lock);
+        let _ = fs::remove_dir_all(control);
+    }
+
+    /// #476: only the dead session past the retention goes. A live one, one
+    /// that cannot be identified, and a younger dead one stay, and the holder
+    /// of the shared inbox is not asked to stop.
+    #[test]
+    fn prune_removes_only_expired_dead_sessions() {
+        let _guard = serialize_forks_and_locks();
+        let control = temp_control("prune-sessions");
+        let (inbox, lock) = hold_inbox(&control);
+        let retention = Duration::from_secs(3_600);
+        let pid = std::process::id();
+        // The PID belongs to another process and the recorded job is gone.
+        let other = Some(OTHER_PROCESS_KEY.to_string());
+        let job = fresh_job_name("gone");
+        let (own, _) = recorded_start_identity(pid);
+        for (id, started_at, age, liveness) in [
+            ("svc-old", other.clone(), retention * 2, Liveness::Dead),
+            ("svc-young", other, retention / 2, Liveness::Dead),
+            ("svc-live", own, retention * 2, Liveness::Live),
+            ("svc-unknown", None, retention * 2, Liveness::Unresolved),
+        ] {
+            let mut record = session_record(pid, started_at, Some(job.clone()));
+            record.id = id.to_string();
+            record.spec.inbox = inbox.display().to_string();
+            assert_eq!(is_session_alive(&record), liveness, "{id}");
+            write_session_record(&control, &record).expect("write session");
+            File::options()
+                .write(true)
+                .open(session_record_path(&control, id).expect("record path"))
+                .and_then(|file| file.set_modified(std::time::SystemTime::now() - age))
+                .expect("backdate session record");
+        }
+
+        prune_dead_sessions(&control, retention).expect("prune");
+
+        let mut ids: Vec<String> = list_session_records(&control)
+            .expect("list sessions")
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["svc-live", "svc-unknown", "svc-young"]);
+        assert!(!inbox.join("serve.stop").exists());
         drop(lock);
         let _ = fs::remove_dir_all(control);
     }

@@ -126,8 +126,9 @@ pub const USAGE: &str = concat!(
     "baton pick [--control <dir>]\n",
     "    Browse managed service sessions, view a live role log tail, and send an operator message.\n",
     "\n",
-    "baton service run [--control <dir>] [--task-retention <duration>]\n",
+    "baton service run [--control <dir>] [--task-retention <duration>] [--session-retention <duration>]\n",
     "    Run the service control-plane loop.\n",
+    "    `--session-retention <duration>` removes the record of a session that has been dead for longer than this (e.g. `12h`, `30d`); `0` is rejected; omitting it keeps the 7-day default. The inbox and outbox are never touched.\n",
     "baton service start [--control <dir>] --inbox <dir> --outbox <dir> [--poll-ms <n>] [--agent-cmd <program> [--agent-arg <arg>]... [--agent-cwd <dir>] [--agent-timeout-ms <n>] [--agent-output raw|json [--agent-result-key <key>]] [--agent-batch-max <n>] [--agent-input body|batch-json]] [--role <name>] [--registry <path>]\n",
     "    Start a supervised service session. `--agent-timeout-ms 0` waits indefinitely for the agent (no read deadline); a positive value is a bounded read timeout; omitting it keeps the 600000 ms default.\n",
     "    `--agent-batch-max <n>` and `--agent-input body|batch-json` are forwarded to the underlying `baton serve`, same as direct-serve batching; `--agent-batch-max` above `1` requires `--agent-input batch-json`.\n",
@@ -3695,10 +3696,11 @@ fn parse_service<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<Comma
     }
 }
 
-/// Parses `baton service run [--control <dir>] [--task-retention <duration>]`.
+/// Parses `baton service run [--control <dir>] [--task-retention <duration>] [--session-retention <duration>]`.
 fn parse_service_run<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<Command> {
     let mut control: Option<String> = None;
     let mut task_retention_ms: Option<u64> = None;
+    let mut session_retention_ms: Option<u64> = None;
     while let Some(arg) = iter.next() {
         let mut take = |flag: &str| -> Result<String> {
             iter.next()
@@ -3722,6 +3724,18 @@ fn parse_service_run<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<C
                     &other["--task-retention=".len()..],
                 )?);
             }
+            "--session-retention" => {
+                session_retention_ms = Some(parse_duration_ms(
+                    "--session-retention",
+                    &take("--session-retention")?,
+                )?)
+            }
+            other if other.starts_with("--session-retention=") => {
+                session_retention_ms = Some(parse_duration_ms(
+                    "--session-retention",
+                    &other["--session-retention=".len()..],
+                )?);
+            }
             other => return Err(usage(&format!("unexpected argument {other:?}"))),
         }
     }
@@ -3729,6 +3743,7 @@ fn parse_service_run<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<C
     Ok(Command::Service(service::ServiceCommand::Run {
         control,
         task_retention_ms,
+        session_retention_ms,
     }))
 }
 
@@ -7639,7 +7654,8 @@ mod tests {
             parse_args(&argv(&["service", "run"])).expect("parses"),
             Command::Service(service::ServiceCommand::Run {
                 control: None,
-                task_retention_ms: None
+                task_retention_ms: None,
+                session_retention_ms: None
             })
         );
     }
@@ -7650,7 +7666,8 @@ mod tests {
             parse_args(&argv(&["service", "run", "--control", "/tmp/ctl"])).expect("parses"),
             Command::Service(service::ServiceCommand::Run {
                 control: Some("/tmp/ctl".to_string()),
-                task_retention_ms: None
+                task_retention_ms: None,
+                session_retention_ms: None
             })
         );
     }
@@ -7661,7 +7678,8 @@ mod tests {
             parse_args(&argv(&["service", "run", "--task-retention", "6h"])).expect("parses"),
             Command::Service(service::ServiceCommand::Run {
                 control: None,
-                task_retention_ms: Some(6 * 60 * 60 * 1_000)
+                task_retention_ms: Some(6 * 60 * 60 * 1_000),
+                session_retention_ms: None
             })
         );
     }
@@ -7670,6 +7688,31 @@ mod tests {
     fn parse_service_run_rejects_zero_task_retention() {
         assert!(matches!(
             parse_args(&argv(&["service", "run", "--task-retention", "0"])).unwrap_err(),
+            BatonError::Usage(_)
+        ));
+    }
+
+    #[test]
+    fn parse_service_run_parses_session_retention() {
+        for args in [
+            &["service", "run", "--session-retention", "30d"][..],
+            &["service", "run", "--session-retention=30d"][..],
+        ] {
+            assert_eq!(
+                parse_args(&argv(args)).expect("parses"),
+                Command::Service(service::ServiceCommand::Run {
+                    control: None,
+                    task_retention_ms: None,
+                    session_retention_ms: Some(30 * 24 * 60 * 60 * 1_000)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn parse_service_run_rejects_zero_session_retention() {
+        assert!(matches!(
+            parse_args(&argv(&["service", "run", "--session-retention", "0"])).unwrap_err(),
             BatonError::Usage(_)
         ));
     }
