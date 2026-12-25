@@ -5,9 +5,10 @@
     <!-- Replace /Users/YOUR_USER with the account that owns this LaunchAgent. -->
     <key>Label</key>
     <string>com.shukebeta.baton.service</string>
+    <!-- For a `cargo install` binary, change .local/bin to .cargo/bin in the first ProgramArguments string. -->
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/YOUR_USER/.cargo/bin/baton</string>
+        <string>/Users/YOUR_USER/.local/bin/baton</string>
         <string>service</string>
         <string>run</string>
     </array>

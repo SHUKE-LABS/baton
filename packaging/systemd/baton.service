@@ -9,6 +9,8 @@
 # Install (per-user, no root required):
 #   mkdir -p ~/.config/systemd/user
 #   cp packaging/systemd/baton.service ~/.config/systemd/user/
+#   # for a `cargo install` binary, change .local/bin to .cargo/bin in the
+#   # ExecStart and ExecStop lines
 #   # set BATON_HOME in the unit only when the default home is not suitable
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now baton.service
@@ -22,8 +24,12 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/baton service run
-ExecStop=%h/.cargo/bin/baton service teardown
+ExecStart=%h/.local/bin/baton service run
+ExecStop=%h/.local/bin/baton service teardown
+# Leave sessions running when only the supervisor dies; ExecStop ends them.
+KillMode=process
+# Keep the unit up when the kernel OOM-kills one agent.
+OOMPolicy=continue
 Restart=on-failure
 RestartSec=2
 
