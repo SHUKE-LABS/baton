@@ -971,7 +971,7 @@ release_npm_latest_version() {
     local registry="${BATON_NPM_REGISTRY:-https://registry.npmjs.org}" version=""
 
     version="$(curl -sf --retry 4 --max-time 20 \
-        "${registry}/-/package/@shukelabs%2fbaton/dist-tags" | \
+        "${registry}/-/package/@shukelabs/baton/dist-tags" | \
         node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).latest')" || version=""
     release_validate_version "${version}" || {
         printf '::error::could not determine the npm latest version\n' >&2

@@ -624,7 +624,7 @@ const server = http.createServer((request, response) => {
   const match = /^\/@shukelabs\/([^/]+)\/([^/]+)$/.exec(request.url);
   let status = 404;
   let body = '';
-  if (request.url === '/-/package/@shukelabs%2fbaton/dist-tags') {
+  if (request.url === '/-/package/@shukelabs/baton/dist-tags') {
     const latest = lines('npm-latest')[0];
     if (latest) {
       status = 200;
