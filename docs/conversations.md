@@ -204,6 +204,15 @@ reply reports `stop_reason: "max_tokens"`, the invoking driver emits a visible
 warning on stderr; this also applies when the reply arrived through a mailbox
 or subprocess participant. The terminal reason is printed to stderr.
 
+The trail is written **turn by turn**. The output is opened after the arguments
+are validated and before the first turn, so an `--out` path that cannot be
+created fails before any participant is asked. Opening replaces an existing file,
+so rerunning with the same path discards the earlier trail at the start of the
+run. Each envelope is written and flushed as soon as it joins the trail, so an
+interrupted run keeps the seed and every reply received so far. If a write
+fails, no further turn starts and the command exits non-zero with the write
+error.
+
 ### Terminal conditions
 
 Whichever trips first ends the run:
@@ -310,7 +319,9 @@ baton converse-ring --registry <path> --roster <a,b,c> (--seed <text> | --seed-f
   addressed from `roster[0]` to `roster[1]`.
 - `--await-ms <n>` — how long each turn waits for its peer's reply (positive
   integer; default `60000`), as for `converse --b-await-ms`.
-- `--out <path>` — where the JSONL trail is written; stdout when omitted.
+- `--out <path>` — where the JSONL trail is written, turn by turn as for
+  [`converse`](#conversing-baton-converse); stdout when omitted. An unreadable
+  registry or unknown roster name leaves an existing file unchanged.
 
 ### Routing registry (name → mailbox)
 
