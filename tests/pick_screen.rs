@@ -133,6 +133,36 @@ fn wait_for_layout(picker: &mut PtySession, what: &str, expected: &[&str]) {
     });
 }
 
+fn wait_for_tail(picker: &mut PtySession, what: &str) {
+    picker.wait_for(what, |screen| {
+        if screen_rows(screen)[1].starts_with("Esc list") {
+            Ok(())
+        } else {
+            Err("the tail is not open".to_string())
+        }
+    });
+}
+
+/// Waits for the list with a session called `name` selected.
+fn wait_for_selected(picker: &mut PtySession, name: &str) {
+    let start = format!("> [failed] {name} ");
+    picker.wait_for(&start, |screen| {
+        if screen_rows(screen)
+            .iter()
+            .any(|row| row.starts_with(&start))
+        {
+            Ok(())
+        } else {
+            Err("not selected in the list".to_string())
+        }
+    });
+}
+
+/// What a terminal in bracketed paste mode sends for a paste of `text`.
+fn paste(text: &str) -> String {
+    format!("\u{1b}[200~{}\u{1b}[201~", text.replace('\n', "\r"))
+}
+
 /// `path` as a label of at most `max` cells.
 fn cut_label(path: &Path, max: usize) -> String {
     let path = path.display().to_string();
@@ -205,11 +235,15 @@ fn check_every_screen(cols: u16, rows: u16, label_width: usize) {
             "error: message must not be empty",
         ],
     );
-    picker.send(&"中".repeat(300));
+    // The last cell stays free, and a wide character needs two.
+    let first = (usize::from(cols) - 1 - "message: ".len()) / 2;
+    let per_row = (usize::from(cols) - 1) / 2;
+    picker.send(&"中".repeat(first + per_row + 1));
+    let (first, full) = ("中".repeat(first), "中".repeat(per_row));
     wait_for_layout(
         &mut picker,
         "compose with a long message",
-        &[&title, keys, "", "message: 中中…"],
+        &[&title, keys, "", &format!("message: {first}"), &full, "中"],
     );
 
     picker.send("\u{11}"); // Ctrl-Q
@@ -317,13 +351,7 @@ fn refreshes_keep_the_operator_state_and_show_their_errors() {
     );
 
     picker.send("\u{1b}");
-    picker.wait_for("tail", |screen| {
-        if screen_rows(screen)[1].starts_with("Esc list") {
-            Ok(())
-        } else {
-            Err("the tail is not open".to_string())
-        }
-    });
+    wait_for_tail(&mut picker, "tail");
     picker.send("\u{1b}");
     picker.wait_for("list with the same selection", |screen| {
         let rows = screen_rows(screen);
@@ -383,18 +411,161 @@ fn message_to_a_dead_role_less_session_shows_an_error() {
     wait_for_list(&mut picker, "list");
     picker.send("\rmhello\r");
     picker.wait_for("send error", |screen| {
-        let error = "status: send failed: ";
-        if screen_rows(screen).iter().any(|row| row.starts_with(error)) {
+        let rows = screen_rows(screen);
+        if rows[3].trim_end() == "message: hello" && rows[4].starts_with("error: send failed: ") {
             Ok(())
         } else {
-            Err("no send error".to_string())
+            Err("no text with a send error".to_string())
         }
     });
     let pending = fixture.root.join("svc-a/inbox/pending");
     let queued = fs::read_dir(pending).expect("list pending").count();
     assert_eq!(queued, 0, "the message was queued");
     picker.send("\u{1b}");
-    wait_for_list(&mut picker, "list after the error");
+    wait_for_tail(&mut picker, "tail after the error");
+    picker.send("\u{1b}");
+    wait_for_list(&mut picker, "list after the tail");
     picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
+}
+
+#[test]
+fn paste_changes_nothing_outside_the_prompt_and_the_mode_ends_with_the_picker() {
+    let fixture = Fixture::new("paste-ignored");
+    let mut picker = fixture.pick(110, 24);
+    let paste_mode = |wanted: bool| {
+        move |screen: &vt100::Screen| {
+            if screen.bracketed_paste() == wanted {
+                Ok(())
+            } else {
+                Err(format!("bracketed paste should be {wanted}"))
+            }
+        }
+    };
+    picker.wait_for("paste mode while running", paste_mode(true));
+    // The key after each paste shows what the paste left behind: had it acted
+    // on the list, the selection would not be one below the first row.
+    let keys = "j\nmq";
+    picker.send(&paste(keys));
+    picker.send("j");
+    wait_for_selected(&mut picker, "reviewer");
+    picker.send("\r");
+    wait_for_tail(&mut picker, "tail");
+    picker.send(&paste(keys));
+    picker.send("m");
+    let title = format!("{TITLE}reviewer / svc-b");
+    picker.send("!");
+    wait_for_layout(
+        &mut picker,
+        "prompt without the pasted text",
+        &[&title, "Enter send", "", "message: !"],
+    );
+    picker.send("\u{11}"); // Ctrl-Q
+    assert!(picker.wait_for_exit().success(), "picker failed");
+    picker.wait_for("paste mode after the exit", paste_mode(false));
+}
+
+#[test]
+fn end_of_a_long_message_and_its_error_stay_visible_at_60x16() {
+    let fixture = Fixture::new("long-message");
+    let lines = |last: usize| {
+        let lines = (1..=last).map(|line| format!("line {line}"));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let long = format!("{}END", "a".repeat(1997));
+    for (text, end) in [(long, "END"), (lines(40), "line 40")] {
+        let mut picker = fixture.pick(60, 16);
+        wait_for_first_row(&mut picker);
+        picker.send("\rm");
+        // crossterm can leave the rest of a long paste unread when its start
+        // arrives together with a key.
+        picker.wait_for("empty prompt", |screen| {
+            if screen_rows(screen)[3].starts_with("message:") {
+                Ok(())
+            } else {
+                Err("the prompt is not open".to_string())
+            }
+        });
+        picker.send(&paste(&text));
+        let ends_at = |index: usize, error: &'static str| {
+            move |screen: &vt100::Screen| {
+                let rows = screen_rows(screen);
+                if let Some(row) = (0..16).find(|row| screen.row_wrapped(*row)) {
+                    return Err(format!("row {row} is wider than the terminal"));
+                }
+                if !rows[index].trim_end().ends_with(end) || !rows[14].starts_with(error) {
+                    return Err(format!("no {end:?} in row {index} above {error:?}"));
+                }
+                Ok(())
+            }
+        };
+        picker.wait_for("end of the message", ends_at(14, ""));
+        picker.send("\r");
+        picker.wait_for("end and error", ends_at(13, "error: send failed: "));
+        picker.send("\u{11}"); // Ctrl-Q
+        assert!(picker.wait_for_exit().success(), "picker failed");
+    }
+}
+
+fn wait_for_first_row(picker: &mut PtySession) {
+    picker.wait_for("list", |screen| {
+        if screen_rows(screen)[3].starts_with("> [failed] ") {
+            Ok(())
+        } else {
+            Err("the list is not open".to_string())
+        }
+    });
+}
+
+#[test]
+fn message_outlives_the_record_of_its_session() {
+    let fixture = Fixture::new("vanished-record");
+    let record = |id: &str| fixture.control().join(format!("sessions/{id}.json"));
+    let mut picker = fixture.pick(110, 24);
+    wait_for_first_row(&mut picker);
+    picker.send("j\rmkept");
+    let title = format!("{TITLE}reviewer / svc-b");
+    let gone = format!("{TITLE}svc-b (no longer exists)");
+    let (keys, error) = (
+        "Enter send",
+        "error: send failed: configuration error: session svc-b no longer exists",
+    );
+    wait_for_layout(
+        &mut picker,
+        "typed text",
+        &[&title, keys, "", "message: kept"],
+    );
+
+    // First two other sessions are left, then none.
+    fs::remove_file(record("svc-b")).expect("remove the target record");
+    wait_for_layout(
+        &mut picker,
+        "text without its session",
+        &[&gone, keys, "", "message: kept"],
+    );
+    picker.send("\r");
+    let failed = [gone.as_str(), keys, "", "message: kept", error];
+    wait_for_layout(&mut picker, "refused send", &failed);
+    for id in ["svc-a", "svc-c"] {
+        fs::remove_file(record(id)).expect("remove another record");
+    }
+    // Long enough for a timed refresh.
+    thread::sleep(Duration::from_secs(6));
+    picker.send("!");
+    wait_for_layout(
+        &mut picker,
+        "text without any session",
+        &[&gone, keys, "", "message: kept!"],
+    );
+    picker.send("\r");
+    let failed = [gone.as_str(), keys, "", "message: kept!", error];
+    wait_for_layout(&mut picker, "refused send without any session", &failed);
+
+    for id in ["svc-a", "svc-b", "svc-c"] {
+        let pending = fixture.root.join(id).join("inbox/pending");
+        let queued = fs::read_dir(pending).expect("list pending").count();
+        assert_eq!(queued, 0, "a message was queued for {id}");
+    }
+    picker.send("\u{11}"); // Ctrl-Q
     assert!(picker.wait_for_exit().success(), "picker failed");
 }

@@ -396,3 +396,58 @@ fn role_less_session_receives_a_message_and_shows_the_exchange() {
     assert_eq!(request["from"], "operator");
     assert_eq!(request["origin"], "operator");
 }
+
+#[test]
+fn pasted_lines_are_one_message_that_only_enter_sends() {
+    let session = LiveSession::start("paste-send", Some("reviewer"));
+    let mut picker = session.pick();
+    picker.wait_for("live session", |screen| {
+        if screen_rows(screen)[3].starts_with("> [idle  ] reviewer ") {
+            Ok(())
+        } else {
+            Err("the session is not idle".to_string())
+        }
+    });
+    let count = |child: &str| {
+        let dir = session.root.path.join("inbox").join(child);
+        fs::read_dir(dir).map_or(0, |entries| entries.count())
+    };
+    picker.send("\rm");
+    picker.send("\u{1b}[200~Please do not deploy:\rmain is broken\rquestions first\u{1b}[201~");
+    picker.wait_for("pasted lines", |screen| {
+        let rows = screen_rows(screen);
+        let shown = rows[3..6].iter().map(|row| row.trim_end());
+        if shown.eq([
+            "message: Please do not deploy:",
+            "main is broken",
+            "questions first",
+        ]) {
+            Ok(())
+        } else {
+            Err("the prompt does not show the three lines".to_string())
+        }
+    });
+    // Many polls of the session, so a message would have been taken by now.
+    thread::sleep(Duration::from_millis(300));
+    let sent = ["pending", "claimed", "done"].map(count);
+    assert_eq!(sent, [0; 3], "the paste sent a message");
+
+    picker.send("\r");
+    picker.wait_for("reply", |screen| {
+        let rows = screen_rows(screen);
+        if rows.iter().any(|row| row.starts_with("  < stub reply")) {
+            Ok(())
+        } else {
+            Err("no reply in the tail".to_string())
+        }
+    });
+    let sent = ["pending", "claimed", "done"].map(count);
+    assert_eq!(sent, [0, 0, 1], "not exactly one message");
+    let captured = fs::read_to_string(session.root.path.join("received-body"));
+    assert_eq!(
+        captured.expect("stub captured the body"),
+        "Please do not deploy:\nmain is broken\nquestions first"
+    );
+    picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
+}

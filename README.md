@@ -291,6 +291,10 @@ The default control directory is the same per-user service directory used by
 `m` to compose an operator message, `Enter` to send it, and `Esc` to cancel
 composition or return to the list. `q` quits outside composition, `Ctrl-C` or
 `Ctrl-Q` always quits, and inside composition `q` is ordinary message text.
+Pasted lines stay together as one message, which only `Enter` sends (not on
+Windows, where each pasted line end still counts as `Enter`). After a failed
+send, the text stays in the prompt with the error: `Enter` tries again and
+`Esc` discards it.
 `busy` means the live service has a live mailbox worker processing a claim;
 `idle` means it is live with no claim; `failed` covers dead or unverified
 service processes, stale claims, missing mailbox daemons, and a non-zero worker
