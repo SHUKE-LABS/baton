@@ -26,6 +26,7 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 
 use crate::cli::{SendSource, build_send_envelope};
@@ -33,12 +34,14 @@ use crate::error::{BatonError, Result};
 use crate::log::{self, Outcome};
 use crate::mailbox::{self, MailboxDaemon, MailboxState};
 use crate::message::MessageKind;
+use crate::participant::TRANSCRIPT_DIR;
 use crate::roles::{self, RolesHome};
 use crate::service::{self, SessionLiveness, SessionView};
 
 const TITLE_START: &str = "baton pick  —  ";
 const MAX_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_TAIL_LINES: usize = 28;
+const MAX_TRANSCRIPT_NAME_BYTES: u64 = 32 * 1024;
 const MAX_CELL_WIDTH: usize = 96;
 const MIN_LABEL_WIDTH: usize = 20;
 const MIN_ID_WIDTH: usize = 18;
@@ -82,6 +85,10 @@ pub fn run(control: Option<String>) -> Result<()> {
             UiEvent::Input(event) => {
                 if model.handle_input(event) {
                     break;
+                }
+                // The key can have selected a session with another transcript.
+                if let Err(err) = watcher.refresh(model.watch_paths()) {
+                    model.refresh_problem = Some(format!("refresh failed: {err}"));
                 }
                 model.render()?;
             }
@@ -183,6 +190,8 @@ struct SessionRow {
     queue_depth: usize,
     last_activity: Option<SystemTime>,
     detail: Option<String>,
+    /// The live transcript that the agent of the running turn has named.
+    transcript: Option<PathBuf>,
 }
 
 /// What one draw puts on the terminal.
@@ -282,9 +291,14 @@ impl PickerModel {
 
     fn build_row(&self, view: SessionView) -> SessionRow {
         let mailbox_root = PathBuf::from(&view.spec.inbox);
+        let mut transcript = None;
         let (mut state, queue_depth, mut detail) = match mailbox::status(&mailbox_root, MAX_RUNTIME)
         {
             Ok(status) => {
+                // Not `RowState`: an error streak shows a busy session as failed.
+                if status.state == MailboxState::Busy {
+                    transcript = running_transcript(&mailbox_root);
+                }
                 let state = row_state(view.liveness, status.state, status.daemon);
                 let detail = if status.state == MailboxState::CrashedStale {
                     Some("stale claimed work".to_string())
@@ -312,6 +326,7 @@ impl PickerModel {
             state,
             queue_depth,
             detail,
+            transcript,
         }
     }
 
@@ -451,7 +466,7 @@ impl PickerModel {
         let mut paths = vec![self.control.join("sessions"), self.home.roles_dir()];
         for row in &self.rows {
             let inbox = PathBuf::from(&row.view.spec.inbox);
-            for child in ["pending", "claimed", "done", "agent-stderr"] {
+            for child in ["pending", "claimed", "done", "agent-stderr", TRANSCRIPT_DIR] {
                 paths.push(inbox.join(child));
             }
             if let Some(path) = &row.view.stderr_path {
@@ -463,6 +478,7 @@ impl PickerModel {
                 paths.push(role_dir.join("sessions"));
             }
         }
+        paths.extend(self.selected_row().and_then(|row| row.transcript.clone()));
         paths
     }
 
@@ -744,6 +760,22 @@ fn build_tail(row: &SessionRow, home: &RolesHome, room: usize) -> Vec<String> {
         }
     }
 
+    if let Some(path) = &row.transcript
+        && let Ok(bytes) = read_tail_bytes(path)
+    {
+        // The screen is cut at the bottom, so the lines above give way: the
+        // newest line of the transcript is the one the operator looks for.
+        let keep = (room / 2 + 1).min(room.saturating_sub(2));
+        if keep < 2 {
+            lines.clear();
+        } else if lines.len() > keep {
+            lines.drain(1..=lines.len() - keep);
+        }
+        lines.push(format!("[agent transcript: {}]", path.display()));
+        let shown = transcript_lines(&bytes);
+        let left = room.saturating_sub(lines.len()).max(1);
+        lines.extend_from_slice(&shown[shown.len().saturating_sub(left)..]);
+    }
     if let Some(path) = newest_file(&inbox.join("agent-stderr"), Some("stderr")) {
         lines.push(format!("[agent diagnostics: {}]", path.display()));
         lines.extend(raw_tail_lines(&path));
@@ -758,6 +790,88 @@ fn build_tail(row: &SessionRow, home: &RolesHome, room: usize) -> Vec<String> {
         lines.push("No durable log output is available yet.".to_string());
     }
     lines
+}
+
+/// The transcript that the agent of a claimed message has named, if it can be
+/// tailed.
+fn running_transcript(inbox: &Path) -> Option<PathBuf> {
+    fs::read_dir(inbox.join("claimed"))
+        .ok()?
+        .filter_map(|entry| mailbox::json_key(&entry.ok()?.path()))
+        .find_map(|key| named_transcript(&inbox.join(TRANSCRIPT_DIR).join(key)))
+}
+
+fn named_transcript(slot: &Path) -> Option<PathBuf> {
+    let mut name = String::new();
+    open_regular(slot)?
+        .take(MAX_TRANSCRIPT_NAME_BYTES)
+        .read_to_string(&mut name)
+        .ok()?;
+    let path = PathBuf::from(name.trim());
+    // A relative path would be looked up from the picker's own directory.
+    (path.is_absolute() && open_regular(&path).is_some()).then_some(path)
+}
+
+/// Opens a file, but not a FIFO, which would block the picker.
+fn open_regular(path: &Path) -> Option<File> {
+    path.is_file().then(|| File::open(path).ok())?
+}
+
+/// The newest lines of a transcript. A file with entries of the known shape
+/// shows only those; any other file shows its raw lines.
+fn transcript_lines(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut entries = text.lines().filter_map(transcript_entry).peekable();
+    if entries.peek().is_none() {
+        return raw_tail_lines_from_bytes(bytes);
+    }
+    let mut lines = entries.flatten().collect::<Vec<_>>();
+    lines.drain(..lines.len().saturating_sub(MAX_TAIL_LINES));
+    lines
+}
+
+/// The readable lines of one JSONL entry whose `message.content` is a text or a
+/// list of `text`, `tool_use` and `tool_result` blocks; `None` for any other
+/// line. The text of a `user` entry is the request, which the tail shows above.
+fn transcript_entry(line: &str) -> Option<Vec<String>> {
+    let entry: Value = serde_json::from_str(line).ok()?;
+    let message = entry.get("message")?;
+    let from_user = message.get("role").and_then(Value::as_str) == Some("user");
+    let show = |mark: &str, text: &str| {
+        let text = single_line(text.trim(), MAX_CELL_WIDTH);
+        (!text.is_empty()).then(|| format!("  {mark}{text}"))
+    };
+    let blocks = match message.get("content")? {
+        Value::String(_) if from_user => return Some(Vec::new()),
+        Value::String(text) => return Some(show("", text).into_iter().collect()),
+        Value::Array(blocks) => blocks,
+        _ => return None,
+    };
+    let field = |block: &Value, key: &str| {
+        let text = block.get(key).and_then(Value::as_str);
+        text.unwrap_or_default().to_string()
+    };
+    Some(
+        blocks
+            .iter()
+            .filter_map(|block| match block.get("type")?.as_str()? {
+                "text" if !from_user => show("", &field(block, "text")),
+                "tool_use" => show("tool: ", &field(block, "name")),
+                "tool_result" => {
+                    let text = match block.get("content")? {
+                        Value::Array(parts) => parts
+                            .iter()
+                            .map(|part| field(part, "text"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        _ => field(block, "content"),
+                    };
+                    show("result: ", &text)
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 fn newest_file(dir: &Path, extension: Option<&str>) -> Option<PathBuf> {
@@ -884,11 +998,12 @@ fn raw_tail_lines_from_bytes(bytes: &[u8]) -> Vec<String> {
 
 fn read_tail_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
+    // The file can grow before it is read, so the read has its own limit.
     let len = file.metadata()?.len();
     let start = len.saturating_sub(MAX_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::with_capacity((len - start) as usize);
-    file.read_to_end(&mut bytes)?;
+    file.take(MAX_TAIL_BYTES).read_to_end(&mut bytes)?;
     if start > 0
         && let Some(newline) = bytes.iter().position(|byte| *byte == b'\n')
     {
@@ -1014,11 +1129,18 @@ impl WatchState {
         })
     }
 
+    /// Watches exactly `paths`, each one through its nearest parent while it
+    /// does not exist.
     fn refresh(&mut self, paths: Vec<PathBuf>) -> Result<()> {
-        for path in paths {
-            let Some(candidate) = existing_watch_path(&path) else {
-                continue;
-            };
+        let wanted = paths
+            .iter()
+            .filter_map(|path| existing_watch_path(path))
+            .collect::<HashSet<_>>();
+        for path in self.watched.extract_if(|path| !wanted.contains(path)) {
+            // This fails for a deleted path, whose watch is already gone.
+            let _ = self.watcher.unwatch(&path);
+        }
+        for candidate in wanted {
             if self.watched.contains(&candidate) {
                 continue;
             }
@@ -1341,6 +1463,7 @@ mod tests {
             queue_depth: 0,
             last_activity: None,
             detail: None,
+            transcript: None,
         });
         model
     }
@@ -1408,6 +1531,7 @@ mod tests {
             queue_depth: 0,
             last_activity: None,
             detail: None,
+            transcript: None,
         });
 
         assert!(!model.handle_input(Event::Key(KeyEvent::new(
@@ -1565,6 +1689,7 @@ mod tests {
             queue_depth: 0,
             last_activity: None,
             detail: None,
+            transcript: None,
         };
         model.handle_input(Event::Key(KeyEvent::new(
             KeyCode::Enter,
@@ -1650,6 +1775,7 @@ mod tests {
                 queue_depth: 0,
                 last_activity: None,
                 detail: None,
+                transcript: None,
             })
             .collect();
 
@@ -1680,12 +1806,226 @@ mod tests {
             queue_depth: 0,
             last_activity: None,
             detail: None,
+            transcript: None,
         };
 
         assert_eq!(
             build_tail(&row, &home, 20),
             vec!["No durable log output is available yet.".to_string()]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An inbox with the claimed request `m-1`, whose agent wrote `name`, if
+    /// any, into its transcript slot.
+    fn claimed_inbox(root: &Path, name: Option<&str>) -> PathBuf {
+        let inbox = root.join("inbox");
+        fs::create_dir_all(inbox.join("claimed")).expect("create claimed");
+        fs::create_dir_all(inbox.join(TRANSCRIPT_DIR)).expect("create slots");
+        fs::write(
+            inbox.join("claimed/m-1.json"),
+            envelope(MessageKind::Request, "the request"),
+        )
+        .expect("claim a request");
+        let slot = inbox.join(TRANSCRIPT_DIR).join("m-1");
+        let _ = fs::remove_file(&slot);
+        if let Some(name) = name {
+            fs::write(slot, name).expect("name a transcript");
+        }
+        inbox
+    }
+
+    fn tail_of(root: &Path, role: Option<&str>, inbox: &Path, room: usize) -> Vec<String> {
+        let mut model = model_with_row(root, role, inbox);
+        model.rows[0].transcript = running_transcript(inbox);
+        build_tail(&model.rows[0], &model.home, room)
+    }
+
+    #[test]
+    fn named_transcript_follows_the_mailbox_lines() {
+        let root = temp_root("transcript");
+        let transcript = root.join("live.log");
+        fs::write(&transcript, "step one\nstep \u{1b}[2Jtwo\u{7}\n").expect("write transcript");
+        // `echo` ends the name with a line end.
+        let name = format!("{}\n", transcript.display());
+        let inbox = claimed_inbox(&root, Some(&name));
+
+        assert_eq!(
+            tail_of(&root, None, &inbox, 20),
+            [
+                format!("[mailbox: {}]", inbox.display()),
+                "  > the request".to_string(),
+                format!("[agent transcript: {}]", transcript.display()),
+                "  step one".to_string(),
+                "  step [2Jtwo".to_string(),
+            ]
+        );
+
+        // The slot of a message that is no longer claimed does not count.
+        fs::remove_file(inbox.join("claimed/m-1.json")).expect("end the turn");
+        assert_eq!(running_transcript(&inbox), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unusable_transcript_names_leave_the_tail_as_it_is() {
+        let root = temp_root("no-transcript");
+        let inbox = claimed_inbox(&root, None);
+        let plain = tail_of(&root, None, &inbox, 20);
+        assert_eq!(plain.len(), 2, "only the mailbox lines: {plain:?}");
+
+        let missing = root.join("missing.jsonl").display().to_string();
+        let directory = root.display().to_string();
+        for name in ["", "\n", "Cargo.toml", &missing, &directory] {
+            claimed_inbox(&root, Some(name));
+            assert_eq!(tail_of(&root, None, &inbox, 20), plain, "name {name:?}");
+        }
+
+        // A file that disappears after the snapshot was taken.
+        let mut model = model_with_row(&root, None, &inbox);
+        model.rows[0].transcript = Some(PathBuf::from(&missing));
+        assert_eq!(build_tail(&model.rows[0], &model.home, 20), plain);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_transcripts_and_fifos_leave_the_tail_as_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("unreadable-transcript");
+        let inbox = claimed_inbox(&root, None);
+        let plain = tail_of(&root, None, &inbox, 20);
+
+        let fifo = root.join("fifo");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
+        // SAFETY: plain syscall on a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        claimed_inbox(&root, Some(&fifo.display().to_string()));
+        assert_eq!(tail_of(&root, None, &inbox, 20), plain);
+
+        let secret = root.join("secret");
+        fs::write(&secret, "hidden\n").expect("write transcript");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("chmod transcript");
+        // Root can read it anyway.
+        if File::open(&secret).is_err() {
+            claimed_inbox(&root, Some(&secret.display().to_string()));
+            assert_eq!(tail_of(&root, None, &inbox, 20), plain);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn known_transcript_entries_are_readable_lines() {
+        let transcript = concat!(
+            r#"{"type":"queue-operation","operation":"enqueue"}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":"the request"}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"the request"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"I look\nat it"},{"type":"tool_use","name":"Bash","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"plain\u001b[2J"}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":"done"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assist"#,
+        );
+        assert_eq!(
+            transcript_lines(transcript.as_bytes()),
+            [
+                "  I look at it",
+                "  tool: Bash",
+                "  result: plain[2J",
+                "  result: a b",
+                "  done",
+            ]
+        );
+        // JSONL of another shape stays raw.
+        let other = r#"{"type":"response_item","message":"text"}"#;
+        assert_eq!(transcript_lines(other.as_bytes()), [format!("  {other}")]);
+    }
+
+    #[test]
+    fn transcript_read_is_bounded_from_the_end() {
+        let root = temp_root("transcript-bound");
+        let transcript = root.join("long.log");
+        let limit = MAX_TAIL_BYTES as usize;
+        let mut content = "x".repeat(limit);
+        content.push_str("\nlast line\n");
+        fs::write(&transcript, &content).expect("write transcript");
+        let bytes = read_tail_bytes(&transcript).expect("read transcript");
+        assert_eq!(bytes, b"last line\n", "the cut line is dropped");
+
+        fs::write(&transcript, "y".repeat(2 * limit)).expect("write one long line");
+        let bytes = read_tail_bytes(&transcript).expect("read transcript");
+        assert_eq!(bytes.len(), limit);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn newest_transcript_line_is_visible_below_a_long_role_trail() {
+        let root = temp_root("transcript-room");
+        let transcript = root.join("live.log");
+        let steps = (0..40).map(|n| format!("step {n}\n")).collect::<String>();
+        fs::write(&transcript, steps).expect("write transcript");
+        let inbox = claimed_inbox(&root, Some(&transcript.display().to_string()));
+        let trail = root.join("roles/reviewer/sessions");
+        fs::create_dir_all(&trail).expect("create role trail");
+        let turns = (0..20).map(|n| format!("turn {n}\n")).collect::<String>();
+        fs::write(trail.join("trail.jsonl"), turns).expect("write role trail");
+
+        for room in 3..40 {
+            let lines = tail_of(&root, Some("reviewer"), &inbox, room);
+            let shown = &lines[..room.min(lines.len())];
+            assert!(
+                shown.contains(&"  step 39".to_string()),
+                "room {room}: {shown:?}"
+            );
+            if room >= 6 {
+                assert!(shown[0].starts_with("[role trail: "), "room {room}");
+                assert!(shown.contains(&"  turn 19".to_string()), "room {room}");
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn watches_follow_the_transcript_of_the_selected_session() {
+        let root = temp_root("transcript-watch");
+        let inbox = claimed_inbox(&root, None);
+        let (first, second) = (root.join("first.log"), root.join("second.log"));
+        fs::write(&first, "").expect("write first transcript");
+        fs::write(&second, "").expect("write second transcript");
+        let mut model = model_with_row(&root, None, &inbox);
+        let mut other = model.rows[0].clone();
+        model.rows[0].transcript = Some(first.clone());
+        other.transcript = Some(second.clone());
+        model.rows.push(other);
+
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = WatchState::new(tx).expect("create watcher");
+        watcher.refresh(model.watch_paths()).expect("watch first");
+        assert!(watcher.watched.contains(&first));
+        assert!(!watcher.watched.contains(&second));
+
+        model.move_selection(1);
+        watcher.refresh(model.watch_paths()).expect("watch second");
+        assert!(!watcher.watched.contains(&first));
+        assert!(watcher.watched.contains(&second));
+
+        drain_events_for(&rx, Duration::from_millis(200));
+        let mut file = File::options()
+            .append(true)
+            .open(&second)
+            .expect("open transcript");
+        file.write_all(b"new line\n").expect("append");
+        drop(file);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("an append refreshes the picker");
         let _ = fs::remove_dir_all(root);
     }
 

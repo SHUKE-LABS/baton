@@ -290,7 +290,10 @@ baton service teardown [--control <dir>] [--force]
   requests in `claimed/` and `done/`, each with its reply while that is still in
   the outbox. Replies are read in place, never claimed. The height of the
   terminal sets how many messages are read, and an unreadable or malformed one
-  is left out. A missing source
+  is left out. While a turn runs, the transcript that the agent has
+  [named](external-agent.md#live-transcript-baton_transcript_file) follows these
+  lines, read from its end like the other logs and updated on each append. Older
+  lines above it are dropped to keep its newest line on the screen. A missing source
   is skipped and a torn final JSONL line is tolerated; on Windows the
   Unix-only service-stderr source is simply unavailable. `notify`'s native
   filesystem watcher refreshes the picker as soon as a watched path changes. A

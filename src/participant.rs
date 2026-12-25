@@ -520,6 +520,44 @@ impl OutputAdapter {
     }
 }
 
+/// The inbox child that holds one [`TranscriptSlot`] file per running turn.
+pub(crate) const TRANSCRIPT_DIR: &str = "agent-transcript";
+
+/// Names the slot file to the agent.
+const TRANSCRIPT_FILE_ENV: &str = "BATON_TRANSCRIPT_FILE";
+
+/// The file in which the agent of one turn may write the path of its live
+/// transcript, for `baton pick` to tail. It is removed when the turn ends,
+/// however it ends.
+struct TranscriptSlot {
+    path: String,
+}
+
+impl TranscriptSlot {
+    /// Prepares the slot `<inbox>/agent-transcript/<message-id>`, or returns
+    /// `None` if this turn cannot have one. The path is absolute because the
+    /// agent can run in another directory than `serve`.
+    fn open(inbox: &Path, message_id: &str) -> Option<Self> {
+        if !crate::mailbox::is_safe_key(message_id) {
+            return None;
+        }
+        let dir = std::path::absolute(inbox).ok()?.join(TRANSCRIPT_DIR);
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(message_id).to_str()?.to_string();
+        // A turn that was killed with `serve` leaves its slot behind.
+        match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => None,
+            _ => Some(Self { path }),
+        }
+    }
+}
+
+impl Drop for TranscriptSlot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl ExternalAgentParticipant {
     /// Builds a participant that runs `program` with `args` (layering `envs` over
     /// the inherited environment) in `cwd`, feeding each request body on stdin,
@@ -597,7 +635,8 @@ impl ExternalAgentParticipant {
     fn try_respond(&self, request: &MessageEnvelope) -> Result<String> {
         let mut envs = self.envs.clone();
         envs.extend(self.turn_envs(request));
-        let env_removals = self.env_removals(request);
+        let mut env_removals = self.env_removals(request);
+        let _transcript = self.offer_transcript_slot(request, &mut envs, &mut env_removals);
 
         let (stdout, stderr) = capture_child_output(
             &self.program,
@@ -636,7 +675,9 @@ impl ExternalAgentParticipant {
         let stdin = self.batch_stdin(requests)?;
         let mut envs = self.envs.clone();
         envs.extend(self.turn_envs_batch(requests));
-        let env_removals = self.env_removals(requests.last().expect("non-empty batch"));
+        let last = requests.last().expect("non-empty batch");
+        let mut env_removals = self.env_removals(last);
+        let _transcript = self.offer_transcript_slot(last, &mut envs, &mut env_removals);
 
         let (stdout, stderr) = capture_child_output(
             &self.program,
@@ -650,7 +691,6 @@ impl ExternalAgentParticipant {
 
         // Stamped under the *last* (newest) member's id, mirroring the
         // `BATON_*` env layer's "stamped from the last member" rule.
-        let last = requests.last().expect("non-empty batch");
         self.persist_stderr(&last.message_id, &stderr);
 
         if stdout.trim().is_empty() {
@@ -709,6 +749,27 @@ impl ExternalAgentParticipant {
             .collect();
         let path = dir.join(format!("{safe_id}.stderr"));
         let _ = std::fs::write(&path, stderr.as_bytes());
+    }
+
+    /// Opens the turn's [`TranscriptSlot`] and names it in `BATON_TRANSCRIPT_FILE`.
+    /// Without a slot the variable is stripped, so an inherited one cannot make
+    /// the agent write to another turn's slot. The caller keeps the slot until
+    /// the turn ends.
+    fn offer_transcript_slot(
+        &self,
+        request: &MessageEnvelope,
+        envs: &mut Vec<(String, String)>,
+        env_removals: &mut Vec<&'static str>,
+    ) -> Option<TranscriptSlot> {
+        let slot = self
+            .inbox
+            .as_deref()
+            .and_then(|inbox| TranscriptSlot::open(inbox, &request.message_id));
+        match &slot {
+            Some(slot) => envs.push((TRANSCRIPT_FILE_ENV.to_string(), slot.path.clone())),
+            None => env_removals.push(TRANSCRIPT_FILE_ENV),
+        }
+        slot
     }
 
     /// Builds the `BATON_*` environment layer for one turn, from `request`'s
@@ -2192,6 +2253,105 @@ mod tests {
              ROLE=[]\n\
              ROLE_SET=[]\n"
         );
+    }
+
+    /// The files in the transcript directory of `inbox`.
+    fn transcript_slots(inbox: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(inbox.join(TRANSCRIPT_DIR))
+            .expect("list transcript slots")
+            .map(|entry| entry.expect("slot entry").path())
+            .collect()
+    }
+
+    /// Every turn gets its own empty slot, named by an absolute path, and the
+    /// slot is gone when the turn has ended, whether it succeeded, failed or
+    /// timed out. What the agent writes there is not part of the reply.
+    #[test]
+    fn external_agent_transcript_slot_lives_as_long_as_the_turn() {
+        let dir = TempDir::new("ext-transcript");
+        let inbox = dir.path.join("in");
+        let slot = inbox.join(TRANSCRIPT_DIR).join("m-req-1");
+        let script = |end: &str| {
+            format!(
+                "cat >/dev/null; [ ! -e \"$BATON_TRANSCRIPT_FILE\" ] || echo leftover; \
+                 echo /some/log > \"$BATON_TRANSCRIPT_FILE\"; \
+                 cp \"$BATON_TRANSCRIPT_FILE\" seen; \
+                 printf '%s' \"$BATON_TRANSCRIPT_FILE\"; {end}"
+            )
+        };
+        let respond = |end: &str, timeout| {
+            std::fs::create_dir_all(slot.parent().unwrap()).expect("create slots");
+            std::fs::write(&slot, "/killed/turn").expect("leave a slot behind");
+            let _ = std::fs::remove_file(dir.path.join("seen"));
+            let response = external_agent(&script(end), &dir.path, timeout)
+                .with_inbox(&inbox)
+                .respond(&request_with_body("m-req-1", "go"));
+            assert!(dir.path.join("seen").is_file(), "the agent named a file");
+            assert_eq!(transcript_slots(&inbox), Vec::<PathBuf>::new(), "{end}");
+            response
+        };
+
+        let response = respond("exit 0", Duration::from_secs(5));
+        assert_eq!(response.body, slot.to_str().unwrap());
+        assert_synthesized_error(&respond("exit 3", Duration::from_secs(5)));
+        assert_synthesized_error(&respond("sleep 30", Duration::from_secs(1)));
+    }
+
+    /// A relative `--inbox` still gives an absolute slot path, because the agent
+    /// runs in another directory; a batch uses its newest member's slot.
+    #[test]
+    fn external_agent_transcript_slot_is_absolute_and_named_by_the_last_member() {
+        let slot = TranscriptSlot::open(std::path::Path::new("target/slot-test"), "m-1")
+            .expect("open a slot");
+        assert!(std::path::Path::new(&slot.path).is_absolute());
+        drop(slot);
+        let _ = std::fs::remove_dir_all("target/slot-test");
+
+        let dir = TempDir::new("ext-transcript-batch");
+        let participant = external_agent(
+            "cat >/dev/null; printf '%s' \"$BATON_TRANSCRIPT_FILE\"",
+            &dir.path,
+            Duration::from_secs(5),
+        )
+        .with_inbox(&dir.path)
+        .with_input_mode(AgentInputMode::BatchJson);
+        let batch = [request_with_body("m-1", "a"), request_with_body("m-2", "b")];
+        let expected = dir.path.join(TRANSCRIPT_DIR).join("m-2");
+        for response in participant.respond_batch(&batch) {
+            assert_eq!(response.body, expected.to_str().unwrap());
+        }
+    }
+
+    /// Without a usable slot the turn runs as usual, and a variable inherited
+    /// from the fixed layer is stripped.
+    #[test]
+    fn external_agent_without_a_transcript_slot_strips_the_variable() {
+        let dir = TempDir::new("ext-transcript-none");
+        let blocked = dir.path.join("blocked");
+        std::fs::create_dir_all(&blocked).expect("create inbox");
+        std::fs::write(blocked.join(TRANSCRIPT_DIR), "a file").expect("block the directory");
+        for (inbox, id) in [
+            (None, "m-1"),
+            (Some(&blocked), "m-1"),
+            (Some(&dir.path), "../escape"),
+        ] {
+            let mut participant = ExternalAgentParticipant::new(
+                "sh",
+                [
+                    "-c",
+                    "cat >/dev/null; printf 'SET=[%s]' \"${BATON_TRANSCRIPT_FILE+x}\"",
+                ],
+                [(TRANSCRIPT_FILE_ENV, "/another/turn")],
+                &dir.path,
+                OutputAdapter::Raw,
+                Some(Duration::from_secs(5)),
+            );
+            if let Some(inbox) = inbox {
+                participant = participant.with_inbox(inbox);
+            }
+            let response = participant.respond(&request_with_body(id, "go"));
+            assert_eq!(response.body, "SET=[]", "inbox {inbox:?}, id {id}");
+        }
     }
 
     /// Echoes `BATON_ORIGIN` plus its `${BATON_ORIGIN+x}` presence marker, so
