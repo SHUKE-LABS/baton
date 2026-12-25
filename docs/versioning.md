@@ -31,6 +31,47 @@ the release sequence only when it already holds the next version: `create-tag`
 then takes the next free patch number and names each skipped tag in a warning.
 It never moves or deletes the existing tag.
 
+## Release channels
+
+The repository variable `RELEASE_CHANNELS` decides what a merge publishes.
+While it is not `true`, every merge is an official release: npm `latest` and
+the latest GitHub Release move each time, and no promotion runs.
+
+When it is `true`, there are two channels:
+
+| Channel | npm | GitHub Release | Moves |
+|---|---|---|---|
+| Test build | `npm i -g @shukelabs/baton@beta` | prerelease | on every merge |
+| Official | `npm i -g @shukelabs/baton` | latest | by promotion |
+
+A promotion makes an existing test build official. It creates no tag, build or
+publish. `release.yml` runs it daily at 14:00 UTC, and on demand:
+
+```bash
+gh workflow run release.yml                    # the newest complete version
+gh workflow run release.yml -f version=0.23.1  # a named version
+```
+
+The daily run takes the highest version that has a published GitHub Release and
+whose six packages npm serves. The workflow takes a Release out of draft as its
+last step, so a run that failed earlier is never chosen. The promotion points
+npm `latest` of the root package at that version and marks its GitHub Release
+as the latest full release; a side that is already there is left alone. The
+platform packages need no tag, because the root pins their exact versions. If
+npm or GitHub gives no clear answer, the job fails and changes nothing.
+
+A named version must be complete too, but it may be older than the current
+official one. Such a hold-back lasts only until the next daily run, which again
+picks the newest complete version, so merge the fix or revert before then.
+
+`baton upgrade` follows the latest GitHub Release, so it stays on the official
+channel unless `--version` names a test build.
+
+To turn the channels on, first select "Allow npm dist-tag" for the trusted
+publisher of `@shukelabs/baton` on npmjs.com, then set `RELEASE_CHANNELS` to
+`true`. Without that permission merges still publish to `beta`, but promotions
+fail and `latest` stops moving.
+
 ## README release pin
 
 `README.md` names the current blessed release in its status section and pins
@@ -106,7 +147,8 @@ The same `publish` job also publishes six npm packages per release:
 `@shukelabs/baton-linux-x64`, `-linux-arm64`, `-darwin-x64`, `-darwin-arm64`
 and `-win32-x64`. Each is packed with `npm pack` into `npm-tarballs/`, checked
 against `npm-SHA256SUMS` (published alongside `SHA256SUMS`), and published
-with `npm publish "./npm-tarballs/<tarball>"` by
+with `npm publish "./npm-tarballs/<tarball>"` (plus `--tag beta` for a
+[test build](#release-channels)) by
 `scripts/release.sh publish-npm-packages`. The `./` prefix is required: a
 bare `<dir>/<file>` path (no `./` or other unambiguous prefix) is parsed by
 npm as GitHub shorthand rather than a local file, which fails the publish
@@ -130,7 +172,8 @@ artifacts exist. If that cannot finish it, don't start a new `release.yml` run:
 it only tags whatever is currently at `HEAD` and cannot retarget a past tag.
 Instead add a temporary `workflow_dispatch` workflow (`backfill-<tag>.yml`) that
 reuses `release.yml`'s build/publish steps against the existing tag, dispatch
-it, verify the packages and release, then remove the temporary workflow in a
+it, verify the packages and release (with [release channels](#release-channels)
+on, publish it as a test build), then remove the temporary workflow in a
 follow-up PR.
 This was done for `v0.5.1`.
 
@@ -143,6 +186,7 @@ changing the manifest, lockfile, or commit history.
 
 Release tests cover the baseline boundary, mid-range and carry calculations,
 invalid tags and bump kinds, conventional-commit classification, the
-manifest/lockfile/tag consistency contract, and changelog generation (date
+manifest/lockfile/tag consistency contract, promotion (version selection,
+failures that change nothing), and changelog generation (date
 grouping, bucket order, `[skip ci]` filtering, idempotency, and single-tag
 release-note rendering).
