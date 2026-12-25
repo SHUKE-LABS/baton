@@ -583,7 +583,7 @@ mod imp {
     /// scan; other Unix hosts cache the complete rehydrated execution sample.
     #[allow(dead_code)]
     #[derive(Default)]
-    struct UnixTaskLivenessCache {
+    pub(super) struct UnixTaskLivenessCache {
         #[cfg(target_os = "linux")]
         group: Option<(u64, Liveness, Instant)>,
         #[cfg(not(target_os = "linux"))]
@@ -591,7 +591,7 @@ mod imp {
     }
 
     #[allow(dead_code)]
-    struct UnixServicePlatform;
+    pub(super) struct UnixServicePlatform;
 
     #[allow(dead_code)]
     impl ServicePlatform for UnixServicePlatform {

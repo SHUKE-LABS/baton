@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Child;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,18 @@ use crate::task::{
 /// Bound on the kill-signal (or Windows Job Object) escalation grace
 /// [`abort_task_admission`] gives a running task before giving up on it.
 const KILL_GRACE_MS: u64 = 2_000;
+
+/// How long admission waits for a child with no readable start identity to
+/// turn out to have exited. An exiting process can be unreadable shortly
+/// before it can be waited for.
+const EXIT_CONFIRM_MS: u64 = 100;
+
+/// Start identity recorded for a command that exited before its own could be
+/// read. No process has it, so whatever holds the PID later is never taken
+/// for the task. An absent identity would not do: it selects the fallbacks
+/// for old records, which accept a process with the same command line.
+const EXITED_STARTED_AT: &str = "exited-before-probe";
+const EXITED_START_EPOCH_SECS: i64 = 0;
 
 /// A freshly spawned, not-yet-delivered task: its durable record, its child
 /// process, its platform-specific handle, and the clock reading taken at
@@ -422,6 +435,37 @@ pub(super) fn reject_task_start_request<P: ServicePlatform>(
     )
 }
 
+/// Whether `child` has exited, waiting up to [`EXIT_CONFIRM_MS`] for it.
+/// The exit status stays available from `child`.
+fn confirm_exit(child: &mut Child) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(EXIT_CONFIRM_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) | Err(_) => return false,
+        }
+    }
+}
+
+/// Answers a task-start request; see [`handle_task_start_request_with`].
+pub(super) fn handle_task_start_request<P: ServicePlatform>(
+    control: &Path,
+    request_id: &str,
+    spec_path: &Path,
+    clock: &dyn Clock,
+) -> Result<Option<SpawnedTask<P>>> {
+    handle_task_start_request_with::<P>(
+        control,
+        request_id,
+        spec_path,
+        clock,
+        P::recorded_start_identity,
+    )
+}
+
 /// Validates the requested owner, then spawns the task, persists its
 /// [`TaskRecord`], and answers the request with its task id. It shares the
 /// session handler's admission failure discipline while retaining the
@@ -436,11 +480,16 @@ pub(super) fn reject_task_start_request<P: ServicePlatform>(
 /// as an error response and reported as `Ok(None)`, so the client fails
 /// immediately with the real reason instead of waiting out `START_AWAIT_MS`.
 /// Only a failure to deliver a response at all is propagated as `Err`.
-pub(super) fn handle_task_start_request<P: ServicePlatform>(
+///
+/// `start_identity` reads the start identity of the spawned PID. A command
+/// that exits before that read is still admitted, and the task tick finishes
+/// it from its exit status.
+fn handle_task_start_request_with<P: ServicePlatform>(
     control: &Path,
     request_id: &str,
     spec_path: &Path,
     clock: &dyn Clock,
+    start_identity: impl FnOnce(u32) -> (Option<String>, Option<i64>),
 ) -> Result<Option<SpawnedTask<P>>> {
     let data = fs::read_to_string(spec_path)
         .map_err(|err| BatonError::Io(format!("could not read {spec_path:?}: {err}")))?;
@@ -501,17 +550,22 @@ pub(super) fn handle_task_start_request<P: ServicePlatform>(
         }
     };
     let pid = child.id();
-    let (started_at, start_epoch_secs) = P::recorded_start_identity(pid);
+    let (mut started_at, mut start_epoch_secs) = start_identity(pid);
     if !P::start_identity_is_valid(&started_at, &start_epoch_secs) {
-        let _ = P::abort_uncommitted_spawn(pid, &task_handle);
-        let _ = child.wait();
-        return reject_task_start_request::<P>(
-            control,
-            request_id,
-            format!(
-                "task command (pid {pid}) could not be corroborated right after spawn; treating as a spawn failure"
-            ),
-        );
+        if !confirm_exit(&mut child) {
+            let _ = P::abort_uncommitted_spawn(pid, &task_handle);
+            let _ = child.wait();
+            remove_task_logs_dir(control, &task_id);
+            return reject_task_start_request::<P>(
+                control,
+                request_id,
+                format!(
+                    "task command (pid {pid}) could not be corroborated right after spawn; treating as a spawn failure"
+                ),
+            );
+        }
+        started_at = Some(EXITED_STARTED_AT.to_string());
+        start_epoch_secs = Some(EXITED_START_EPOCH_SECS);
     }
     let started_ms = clock.now_ms();
     let mut record = TaskRecord {
@@ -536,6 +590,7 @@ pub(super) fn handle_task_start_request<P: ServicePlatform>(
     if let Err(err) = write_task_record(control, &record) {
         let _ = P::abort_uncommitted_spawn(pid, &task_handle);
         let _ = child.wait();
+        remove_task_logs_dir(control, &record.id);
         return reject_task_start_request::<P>(control, request_id, admission_error_text(&err));
     }
     wait_for_test_task_admission_barrier();
@@ -572,4 +627,267 @@ pub(super) fn handle_task_start_request<P: ServicePlatform>(
         record.admission = TaskAdmissionPhase::Committed;
     }
     Ok(Some((record, child, task_handle, started_ms)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use crate::service::imp::UnixServicePlatform as Platform;
+    #[cfg(windows)]
+    use crate::service::imp::WindowsServicePlatform as Platform;
+    use crate::service::records::{
+        SessionRecord, read_task_record, sessions_dir, tasks_dir, write_session_record,
+    };
+    use crate::service::task_tick::{DEFAULT_TASK_RETENTION_MS, rehydrate_tasks, tick_one_task};
+    use crate::task::{SystemClock, TASK_SPEC_SCHEMA, TaskCallback, TaskEventBody};
+    use crate::test_support::serialize_forks_and_locks;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    type StartIdentity = (Option<String>, Option<i64>);
+
+    /// A control directory whose session `svc-1` is this test process.
+    struct Control(PathBuf);
+
+    impl Control {
+        fn new(tag: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("baton-admission-{}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(sessions_dir(&path)).expect("create control dir");
+            let pid = std::process::id();
+            let (started_at, start_epoch_secs) = Platform::recorded_start_identity(pid);
+            let spec = serde_json::json!({
+                "schema": crate::service::SESSION_SPEC_SCHEMA,
+                "inbox": path.join("in"),
+                "outbox": path.join("out"),
+            });
+            write_session_record(
+                &path,
+                &SessionRecord {
+                    id: "svc-1".to_string(),
+                    spec: serde_json::from_value(spec).expect("decode session spec"),
+                    pid,
+                    started_at,
+                    start_epoch_secs,
+                    #[cfg(unix)]
+                    stderr_path: String::new(),
+                    #[cfg(windows)]
+                    job: None,
+                },
+            )
+            .expect("write session record");
+            Self(path)
+        }
+
+        /// A task that runs `script` in the platform's shell.
+        fn task_spec(&self, script: &str) -> TaskSpec {
+            #[cfg(unix)]
+            let (command, args) = ("sh", vec!["-c", script]);
+            #[cfg(windows)]
+            let (command, args) = ("cmd.exe", vec!["/D", "/C", script]);
+            TaskSpec {
+                schema: TASK_SPEC_SCHEMA.to_string(),
+                session: "svc-1".to_string(),
+                command: command.to_string(),
+                args: args.into_iter().map(str::to_string).collect(),
+                cwd: None,
+                env: Vec::new(),
+                milestones_ms: Vec::new(),
+                max_duration_ms: 60_000,
+                callback: TaskCallback {
+                    inbox: self.0.join("callback").display().to_string(),
+                    role: None,
+                },
+            }
+        }
+
+        fn start(
+            &self,
+            spec: &TaskSpec,
+            start_identity: impl FnOnce(u32) -> StartIdentity,
+        ) -> (Option<SpawnedTask<Platform>>, TaskStartResponse) {
+            let spec_path = self.0.join("request.json");
+            fs::write(&spec_path, serde_json::to_string(spec).expect("encode"))
+                .expect("write task spec");
+            let task = handle_task_start_request_with::<Platform>(
+                &self.0,
+                "request",
+                &spec_path,
+                &SystemClock,
+                start_identity,
+            )
+            .expect("the request is answered");
+            let response = task_start_response_path(&self.0, "request").expect("response path");
+            let response = fs::read_to_string(response).expect("read response");
+            (task, serde_json::from_str(&response).expect("decode"))
+        }
+
+        fn log_dirs(&self) -> usize {
+            fs::read_dir(self.0.join("task-logs")).map_or(0, |entries| entries.count())
+        }
+    }
+
+    impl Drop for Control {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const LIVE_SCRIPT: &str = if cfg!(windows) {
+        "ping -n 60 127.0.0.1 > NUL"
+    } else {
+        "sleep 60"
+    };
+
+    /// Reads the identity of `pid` only once it has exited.
+    fn identity_after_exit(pid: u32) -> StartIdentity {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let identity = Platform::recorded_start_identity(pid);
+            if identity.0.is_none() {
+                return identity;
+            }
+            assert!(Instant::now() < deadline, "the command exits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Ticks `running` until its record is terminal.
+    fn tick_until_terminal(control: &Path, running: &mut RunningTask<Platform>) {
+        let id = running.record.id.clone();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while running.record.state == TaskState::Running {
+            assert!(Instant::now() < deadline, "the task finishes");
+            tick_one_task(control, &id, running, &SystemClock).expect("tick");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Issue #473: a command that exits before its identity is read is
+    /// admitted, and its record and callback carry its exit code.
+    #[test]
+    fn command_that_exits_before_the_identity_read_is_admitted() {
+        let _guard = serialize_forks_and_locks();
+        for (code, state) in [(0, TaskState::Completed), (7, TaskState::Failed)] {
+            let control = Control::new(&format!("exit-{code}"));
+            let spec = control.task_spec(&format!("exit {code}"));
+            let (task, response) = control.start(&spec, identity_after_exit);
+            assert_eq!(response.error, None);
+            let (record, child, handle, started_ms) = task.expect("the task is admitted");
+            let id = record.id.clone();
+            assert_eq!(response.task_id.as_ref(), Some(&id));
+
+            let mut running = RunningTask::new(record, Some(child), Some(handle), started_ms);
+            tick_until_terminal(&control.0, &mut running);
+            let record = read_task_record(&control.0, &id)
+                .expect("read record")
+                .expect("the terminal record is kept");
+            assert_eq!((record.state, record.exit_code), (state, Some(code)));
+
+            let event = mailbox::Mailbox::open(control.0.join("callback"))
+                .expect("open callback inbox")
+                .claim_next()
+                .expect("claim")
+                .expect("a terminal event");
+            let body: TaskEventBody =
+                serde_json::from_str(&event.request.body).expect("decode event");
+            assert_eq!(body.task_id, id);
+            assert_eq!((body.state, body.exit_code), (Some(state), Some(code)));
+        }
+    }
+
+    /// A live command with no readable identity is ended and refused, and
+    /// leaves nothing behind.
+    #[test]
+    fn live_command_without_an_identity_is_refused() {
+        let _guard = serialize_forks_and_locks();
+        let control = Control::new("live");
+        let child = RefCell::new((0, None));
+        let (task, response) = control.start(&control.task_spec(LIVE_SCRIPT), |pid| {
+            *child.borrow_mut() = (pid, Platform::recorded_start_identity(pid).0);
+            (None, None)
+        });
+        let (pid, key) = child.into_inner();
+        assert!(key.is_some(), "the command was alive");
+        assert!(task.is_none());
+        assert_eq!(response.task_id, None);
+        assert_eq!(
+            response.error,
+            Some(format!(
+                "task command (pid {pid}) could not be corroborated right after spawn; treating as a spawn failure"
+            ))
+        );
+        // The PID can be reused, so compare the start key too.
+        let now = Platform::recorded_start_identity(pid).0;
+        assert!(now.is_none() || now != key, "the command is gone");
+        assert!(list_task_records(&control.0).expect("list").is_empty());
+        assert_eq!(control.log_dirs(), 0);
+    }
+
+    /// A start whose first record write fails leaves no log directory.
+    #[test]
+    fn failed_record_write_leaves_no_log_directory() {
+        let _guard = serialize_forks_and_locks();
+        let control = Control::new("record-write");
+        fs::write(tasks_dir(&control.0), "not a directory").expect("block tasks dir");
+        let (task, response) = control.start(
+            &control.task_spec(LIVE_SCRIPT),
+            Platform::recorded_start_identity,
+        );
+        assert!(task.is_none());
+        let error = response.error.expect("the start is refused");
+        assert!(error.contains("tasks"), "the write failed: {error}");
+        assert_eq!(control.log_dirs(), 0);
+    }
+
+    /// After a supervisor crash, a live process that has the PID and the
+    /// command line of an early-exited task is never signalled.
+    #[test]
+    fn restart_never_signals_a_process_that_reuses_an_exited_pid() {
+        let _guard = serialize_forks_and_locks();
+        let control = Control::new("restart");
+        // The same command line exits at once without the gate file and keeps
+        // running with it.
+        let gate = control.0.join("gate");
+        #[cfg(unix)]
+        let script = format!("while [ -e '{}' ]; do sleep 1; done", gate.display());
+        #[cfg(windows)]
+        let script = format!("if exist {} {LIVE_SCRIPT}", gate.display());
+        let mut spec = control.task_spec(&script);
+        spec.max_duration_ms = 1;
+        let (task, _) = control.start(&spec, identity_after_exit);
+        let (mut record, child, handle, _) = task.expect("the task is admitted");
+        drop((child, handle));
+
+        fs::write(&gate, "").expect("write gate");
+        let log = |name: &str| control.0.join(name);
+        let (mut other, other_handle) =
+            Platform::spawn_task(&spec, &log("out.log"), &log("err.log")).expect("spawn");
+        record.pid = other.id();
+        write_task_record(&control.0, &record).expect("write record");
+
+        let mut tasks =
+            rehydrate_tasks::<Platform>(&control.0, &SystemClock, DEFAULT_TASK_RETENTION_MS, None)
+                .expect("rehydrate");
+        let running = tasks.get_mut(&record.id).expect("the task is tracked");
+        tick_until_terminal(&control.0, running);
+        let ended = (running.record.state, running.record.exit_code);
+
+        // A crash before the commit takes the reconciliation path instead.
+        record.admission = TaskAdmissionPhase::Prepared;
+        write_task_record(&control.0, &record).expect("write record");
+        reconcile_task_admissions::<Platform>(&control.0).expect("reconcile");
+        let left = read_task_record(&control.0, &record.id).expect("read record");
+
+        // Long enough for a signal sent above to show.
+        std::thread::sleep(Duration::from_millis(200));
+        let exited = other.try_wait().expect("poll the other process");
+        let _ = Platform::abort_uncommitted_spawn(other.id(), &other_handle);
+        let _ = other.wait();
+        assert_eq!(exited, None, "the other process is not signalled");
+        assert_eq!(ended, (TaskState::Failed, None));
+        assert_eq!(left, None, "the uncommitted task is removed");
+    }
 }
