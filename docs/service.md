@@ -616,8 +616,10 @@ baton task cancel [--control <dir>] --task <id>
 Startup first drops credential env values (see `--env` above) from every task
 record and pending task request written before that rule existed, so nothing
 on disk carries them and a re-claimed request inherits them from the current
-service environment. A restart re-attaches to live sessions and tasks rather
-than respawning them, and a live process keeps the environment it started
+service environment. A restart does not respawn live sessions or tasks. Tasks
+are supervised again. Sessions keep running: on Unix the new supervisor finds
+them only through their durable records, while on Windows it also reopens their
+Job Objects. A live process keeps the environment it started
 with: rotating or revoking a credential for those takes stopping and
 relaunching the session from a clean environment (`mat baton restart
 <session>` in my-ai-team). A
@@ -851,14 +853,44 @@ needs no path editing on a default host: both use the per-user default
 not suitable, or add the same explicit `--control <dir>` to both `ExecStart`
 and `ExecStop` for an isolated control plane.
 
-`ExecStart` runs `service run`; `ExecStop` runs `service teardown` so a
-`systemctl --user stop`/`restart` tears every managed session down instead of
-orphaning them. `Restart=on-failure` restarts `run` itself if it dies — any
-sessions it had already spawned are, by then, children of init, which reaps
-them on their own eventual exit; a restarted `run` does not re-adopt them,
-so `service status` will report them as no-longer-visible processes needing a
-fresh `service start`. Run `loginctl enable-linger <user>` if the service
-should also survive the user's last session logging out.
+Both lines run `~/.local/bin/baton`, where `npm install --global` and
+`baton install` put the binary. For a `cargo install` binary, change
+`.local/bin` to `.cargo/bin` in the `ExecStart` and `ExecStop` lines.
+
+What survives each event:
+
+- **Supervisor crash.** Sessions keep running with the same PIDs, because
+  `KillMode=process` limits systemd's own kill to the main process.
+  `Restart=on-failure` starts a new `service run`. The new `run` does not
+  regain the sessions' child handles, but `service status`, `stop` and
+  `teardown` still find them through their durable records. The process that
+  inherited them reaps them when they exit.
+- **OOM kill.** `OOMPolicy=continue` keeps the unit up when the kernel kills
+  one process in it, such as an agent, so the other sessions keep running. If
+  the kernel kills `service run` itself, that is a supervisor crash.
+- **Normal stop.** `systemctl --user stop` and `restart` run `ExecStop`
+  (`service teardown`), which ends every session. `restart` does not start
+  them again.
+
+Because of `KillMode=process`, systemd does not clean up sessions that a
+failed `teardown` leaves running. `systemctl --user stop` still exits 0 in that
+case; `systemctl --user status baton.service` shows the unit as `failed`. Run
+`baton service teardown` to end those sessions.
+
+An installed unit is a copy, so it does not change when baton is upgraded. To
+update it, copy the unit again, reapply your own edits, and reload:
+
+```bash
+cp packaging/systemd/baton.service ~/.config/systemd/user/
+grep '^Exec' ~/.config/systemd/user/baton.service   # must name your installed binary
+systemctl --user daemon-reload
+```
+
+The reload applies the new settings to a running unit without a restart. If
+the `Exec` lines name a missing binary, the next `stop` fails this way.
+
+Run `loginctl enable-linger <user>` if the service should also survive the
+user's last session logging out.
 
 ## macOS launchd setup
 
@@ -866,7 +898,9 @@ should also survive the user's last session logging out.
 `KeepAlive` with `SuccessfulExit=false`, so a crash restarts `service run` but
 the clean exit caused by `baton service teardown` does not fight the stop path.
 The example contains `/Users/YOUR_USER` placeholders because LaunchAgent
-`ProgramArguments` entries do not expand `~` or `$HOME`.
+`ProgramArguments` entries do not expand `~` or `$HOME`. It runs
+`.local/bin/baton`; for a `cargo install` binary, change that to
+`.cargo/bin/baton` in the first `ProgramArguments` string.
 
 Install it for the current login session:
 
