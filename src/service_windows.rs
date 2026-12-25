@@ -1172,6 +1172,7 @@ mod tests {
             stdout_path: "stdout.log".to_string(),
             stderr_path: "stderr.log".to_string(),
             delivered_milestones: 0,
+            timeout_at_ms: None,
             terminal_delivered_at_ms: None,
         }
     }
@@ -1343,6 +1344,7 @@ mod tests {
             stdout_path: String::new(),
             stderr_path: String::new(),
             delivered_milestones: 0,
+            timeout_at_ms: None,
             terminal_delivered_at_ms: None,
         };
         write_task_record(&control, &terminal("task-1a", "svc-1")).expect("write task-1a");
@@ -1702,6 +1704,7 @@ mod tests {
             stdout_path: stdout_path.display().to_string(),
             stderr_path: stderr_path.display().to_string(),
             delivered_milestones: 0,
+            timeout_at_ms: None,
             terminal_delivered_at_ms: None,
         };
         write_task_record(control, &record).expect("write task record");
@@ -2187,6 +2190,64 @@ mod tests {
         let _ = fs::remove_dir_all(control);
     }
 
+    /// A supervisor lost between terminating a timed-out task and finalizing
+    /// it leaves only the durable record to say why the task died.
+    #[test]
+    fn timeout_survives_supervisor_loss_before_finalization() {
+        let control = temp_control("timeout-supervisor-loss");
+        let clock = FakeClock::new();
+        let spec = TaskSpec {
+            schema: TASK_SPEC_SCHEMA.to_string(),
+            session: "svc-test".to_string(),
+            command: "ping.exe".to_string(),
+            args: vec!["-n".to_string(), "31".to_string(), "127.0.0.1".to_string()],
+            cwd: None,
+            env: Vec::new(),
+            milestones_ms: Vec::new(),
+            max_duration_ms: 100,
+            callback: TaskCallback {
+                inbox: control.join("callback").display().to_string(),
+                role: None,
+            },
+        };
+        let mut running = spawn_running_task(&control, "task-timeout-loss", spec, &clock);
+        // Detached so the signalling tick cannot finalize the task itself.
+        let mut child = running.child.take().expect("owned task child");
+        clock.advance(100);
+        let tick = tick_one_task(&control, "task-timeout-loss", &mut running, &clock)
+            .expect("timeout tick");
+        assert!(matches!(tick, TaskTick::StillRunning));
+        assert!(
+            running.term_sent_at_ms.is_some(),
+            "the task was terminated for its timeout"
+        );
+        child.wait().expect("terminated task exits");
+        drop(child);
+        drop(running);
+
+        let mut restarted = task_tick::rehydrate_tasks::<WindowsServicePlatform>(
+            &control,
+            &clock,
+            DEFAULT_TASK_RETENTION_MS,
+            None,
+        )
+        .expect("rehydrate tasks")
+        .remove("task-timeout-loss")
+        .expect("task is rehydrated");
+        // The Job Object can report its last member for a moment after exit.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while restarted.record.state == TaskState::Running {
+            assert!(Instant::now() < deadline, "task was not finalized");
+            tick_one_task(&control, "task-timeout-loss", &mut restarted, &clock)
+                .expect("finalizing tick");
+            clock.advance(REHYDRATED_LIVENESS_CACHE_MS);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(restarted.record.state, TaskState::Timeout);
+        assert_eq!(restarted.record.exit_code, None);
+        let _ = fs::remove_dir_all(control);
+    }
+
     /// A terminal record already delivered before a restart is rehydrated
     /// with its `terminal_delivered_at_ms` intact, is never redelivered, and
     /// is reaped exactly once retention elapses.
@@ -2436,6 +2497,7 @@ mod tests {
             stdout_path: String::new(),
             stderr_path: String::new(),
             delivered_milestones: 0,
+            timeout_at_ms: None,
             terminal_delivered_at_ms: None,
         };
         write_task_record(&control, &terminal("task-owned-1", "svc-1")).expect("write owned-1");
@@ -2892,6 +2954,7 @@ mod tests {
             stdout_path: String::new(),
             stderr_path: String::new(),
             delivered_milestones: 0,
+            timeout_at_ms: None,
             terminal_delivered_at_ms: None,
         }
     }
