@@ -1298,7 +1298,6 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[cfg(target_os = "linux")]
     fn drain_events_for(rx: &mpsc::Receiver<UiEvent>, duration: Duration) {
         let deadline = std::time::Instant::now() + duration;
         while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
