@@ -449,10 +449,10 @@ mod imp {
         AdmissionGuard, CONTROL_INFO_FILE, CONTROL_STOP_FILE, CleanupDisposition, ControlLiveness,
         KILL_GRACE_MS, SessionStopGuard, SessionStopMarker, TASK_CONFIRM_READS, TASK_FULL_LISTINGS,
         acquire_control_lock, await_start_response, execute_teardown_with_timeout,
-        handle_start_request, probe_control, reap_session_tasks_with_wait, request_control_stop,
-        request_task_cancel_sentinel, rescan_owned_tasks, session_logs_dir,
-        stop_session_record_with_wait, take_task_start_response,
-        wait_for_control_release_with_timeout,
+        handle_start_request, handle_start_request_with, probe_control,
+        reap_session_tasks_with_wait, request_control_stop, request_task_cancel_sentinel,
+        rescan_owned_tasks, session_logs_dir, stop_session_record_with_wait,
+        take_task_start_response, wait_for_control_release_with_timeout,
     };
     use super::control::{
         POLL_INTERVAL_MS, acquire_admission_lock, current_baton_exe, execute_outcome,
@@ -2882,6 +2882,126 @@ mod imp {
                     .is_empty(),
                 "a failed admission persists no session record"
             );
+        }
+
+        /// Runs one start request whose start identity is read by
+        /// `start_identity`, checks that it is refused and leaves no session
+        /// record or log directory, and returns the error. The child is this
+        /// test binary, which exits because it rejects the `serve` options.
+        fn refused_start_error(
+            control: &Path,
+            request_id: &str,
+            start_identity: impl FnOnce(u32) -> (Option<String>, Option<i64>),
+        ) -> String {
+            let spec_path = control.join("session-request.json");
+            let mut session_spec = spec(
+                &control.join("in").display().to_string(),
+                &control.join("out").display().to_string(),
+            );
+            session_spec.agent_cmd = Some("true".to_string());
+            fs::write(
+                &spec_path,
+                serde_json::to_string(&session_spec).expect("serialize session spec"),
+            )
+            .expect("write session spec");
+
+            let outcome = handle_start_request_with(
+                control,
+                request_id,
+                &spec_path,
+                &SessionIsolation::Unavailable,
+                start_identity,
+            )
+            .expect("a refused start is a handled response");
+            assert!(outcome.is_none(), "a refused start returns no session");
+            assert_eq!(
+                fs::read_dir(sessions_dir(control))
+                    .expect("read sessions dir")
+                    .count(),
+                0,
+                "a refused start leaves no session record or log directory"
+            );
+
+            let response_path = responses_dir(control).join(mailbox::file_name(request_id));
+            let response: StartResponse =
+                serde_json::from_str(&fs::read_to_string(response_path).expect("start response"))
+                    .expect("decode start response");
+            assert!(response.session_id.is_none());
+            response.error.expect("the response carries an error")
+        }
+
+        /// Blocks until child `pid` stops or exits, without reaping it.
+        /// Returns whether it stopped.
+        fn wait_until_stopped_or_exited(pid: u32) -> bool {
+            // SAFETY: `info` is writable storage of the right type, and an
+            // all-zero `siginfo_t` is valid.
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            let flags = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT;
+            // SAFETY: as above; `pid` is an unreaped child of this process.
+            let waited = unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) };
+            assert_eq!(waited, 0, "waitid: {}", std::io::Error::last_os_error());
+            info.si_code == libc::CLD_STOPPED
+        }
+
+        /// Whether no process, running or zombie, has `pid`.
+        fn pid_is_gone(pid: u32) -> bool {
+            // SAFETY: signal 0 only checks that the process exists.
+            let sent = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            sent == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+
+        /// Issue #471: a `serve` that exits before its start identity is read
+        /// is refused with its exit status and last stderr line.
+        #[test]
+        fn start_request_reports_an_exit_before_the_identity_read() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("session-exits-unidentified");
+            let child = Cell::new(0);
+            let error = refused_start_error(&dir.path, "exited", |pid| {
+                child.set(pid);
+                assert!(!wait_until_stopped_or_exited(pid), "the child exits");
+                let identity = recorded_start_identity(pid);
+                assert_eq!(identity, (None, None), "a dead child has no identity");
+                identity
+            });
+            assert!(
+                error.contains("exited during startup (exit status: 101)")
+                    && error.contains("Unrecognized option: 'inbox'"),
+                "the error holds the exit status and its reason: {error}"
+            );
+            assert!(pid_is_gone(child.get()), "the child is reaped");
+        }
+
+        /// Issue #471: a live `serve` with no readable start identity is
+        /// killed, reaped and refused as uncorroborated.
+        #[test]
+        fn start_request_ends_a_live_child_without_an_identity() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("session-live-unidentified");
+            // The child can exit before the stop reaches it; then try again.
+            for attempt in 0..20 {
+                let child = Cell::new(0);
+                let stopped = Cell::new(false);
+                let error = refused_start_error(&dir.path, &format!("live-{attempt}"), |pid| {
+                    child.set(pid);
+                    // SAFETY: `pid` is an unreaped child of this process.
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+                    stopped.set(wait_until_stopped_or_exited(pid));
+                    (None, None)
+                });
+                let pid = child.get();
+                assert!(pid_is_gone(pid), "the child is killed and reaped");
+                if stopped.get() {
+                    assert_eq!(
+                        error,
+                        format!(
+                            "baton serve (pid {pid}) could not be corroborated right after spawn; treating as a spawn failure"
+                        )
+                    );
+                    return;
+                }
+            }
+            panic!("no child was stopped before it exited");
         }
 
         /// A harness-only build (no `local` feature) rejects a start
