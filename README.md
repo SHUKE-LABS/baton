@@ -90,10 +90,11 @@ npm install --global @shukelabs/baton
 baton --version
 ```
 
-This installs the official release, which moves at most once a day unless an
-urgent fix is promoted. To try the newest test build of `main`, run
-`npm i -g @shukelabs/baton@beta`; see
-[release channels](docs/versioning.md#release-channels).
+This installs the official release. When
+[release channels](docs/versioning.md#release-channels) are on, it moves once a
+day at most, unless an urgent fix is promoted, and
+`npm i -g @shukelabs/baton@beta` installs the newest test build of `main`. When
+they are off, every merge to `main` is an official release.
 
 The supported npm platforms are Linux x64 and arm64, macOS x64 and arm64, and
 Windows x64. Unsupported operating-system or CPU combinations fail with a

@@ -1044,7 +1044,8 @@ release_promote() {
     }
     version="$(release_select_promotion "${requested#v}")" || return 1
     npm_latest="$(release_npm_latest_version)" || return 1
-    github_latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" || {
+    github_latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" || github_latest=""
+    release_validate_tag "${github_latest}" || {
         printf '::error::could not determine the latest GitHub Release\n' >&2
         return 1
     }

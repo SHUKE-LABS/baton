@@ -716,6 +716,9 @@ test_promote_failures_change_nothing() (
 unclear answer for the newest|echo 1.11.0 >broken||could not determine whether npm serves
 unclear npm latest|: >npm-latest||could not determine the npm latest version
 unclear GitHub latest|rm github-latest||could not determine the latest GitHub Release
+GitHub latest is empty|: >github-latest||could not determine the latest GitHub Release
+GitHub latest is null|echo null >github-latest||could not determine the latest GitHub Release
+GitHub latest is malformed|echo v1.9 >github-latest||could not determine the latest GitHub Release
 release listing fails|rm releases||could not list the GitHub Releases
 nothing complete|: >npm||no complete version to promote
 named version is incomplete|sed -i.bak /baton-linux-x64@1.10.0/d npm|1.10.0|no complete version to promote
@@ -732,6 +735,47 @@ release_workflow_job() {
         inside && !/^ *#/
     ' "${ROOT}/.github/workflows/release.yml"
 }
+
+# Run the workflow's own release step with a gh stub, for both values that
+# RELEASE_CHANNELS can give NPM_DIST_TAG.
+test_release_workflow_channels() (
+    set -euo pipefail
+    local publish repo dist_tag prerelease assets
+    publish="$(release_workflow_job publish)"
+    grep -qxF "      NPM_DIST_TAG: \${{ vars.RELEASE_CHANNELS == 'true' && 'beta' || '' }}" \
+        <<<"${publish}" || fail "only RELEASE_CHANNELS=true may select the beta dist-tag"
+    grep -qxF '          bash scripts/release.sh publish-npm-packages "${RELEASE_TAG#v}" npm-tarballs "${NPM_DIST_TAG}"' \
+        <<<"${publish}" || fail "the npm publish must get the dist-tag"
+
+    repo="$(mktemp -d)"
+    trap 'rm -rf "${repo}"' EXIT
+    mkdir "${repo}/bin"
+    printf '%s\n' '#!/usr/bin/env bash' 'echo "gh $*" >>"${GH_LOG}"' >"${repo}/bin/gh"
+    chmod +x "${repo}/bin/gh"
+    awk '
+        /^      - name: / { step = ($0 == "      - name: Stage and publish release"); run = 0 }
+        run { sub(/^          /, ""); print }
+        step && /^        run: \|$/ { run = 1 }
+    ' <<<"${publish}" >"${repo}/step.sh"
+    grep -qF 'gh release create' "${repo}/step.sh" || fail "release step not found"
+
+    assets='SHA256SUMS npm-SHA256SUMS'
+    assets+=' dist/baton-1.2.3-x86_64-unknown-linux-gnu.tar.gz'
+    assets+=' dist/baton-1.2.3-aarch64-unknown-linux-gnu.tar.gz'
+    assets+=' dist/baton-1.2.3-x86_64-apple-darwin.tar.gz'
+    assets+=' dist/baton-1.2.3-aarch64-apple-darwin.tar.gz'
+    assets+=' dist/baton-1.2.3-x86_64-pc-windows-msvc.zip'
+    while IFS='|' read -r dist_tag prerelease; do
+        PATH="${repo}/bin:${PATH}" GH_LOG="${repo}/log${dist_tag}" NPM_DIST_TAG="${dist_tag}" \
+            RELEASE_TAG=v1.2.3 GITHUB_REPOSITORY=owner/repo bash "${repo}/step.sh"
+        assert_eq "gh release create v1.2.3 --repo owner/repo --verify-tag --draft${prerelease} --title Baton v1.2.3 --notes-file release-notes/release-notes.md ${assets}
+gh release edit v1.2.3 --repo owner/repo --draft=false" \
+            "$(cat "${repo}/log${dist_tag}")" "gh calls with dist-tag '${dist_tag}'"
+    done <<'CASES'
+|
+beta| --prerelease
+CASES
+)
 
 test_release_workflow_promotion_never_builds() (
     set -euo pipefail
@@ -1591,6 +1635,7 @@ tests=(
     test_npm_publish_dist_tag
     test_promote_selects_the_version
     test_promote_failures_change_nothing
+    test_release_workflow_channels
     test_release_workflow_promotion_never_builds
     test_npm_install_verb
     test_npm_install_hint

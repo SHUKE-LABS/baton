@@ -188,9 +188,9 @@ jobs:
       id-token: write
     env:
       RELEASE_TAG: ${{ needs.tag.outputs.tag }}
-      # Unless RELEASE_CHANNELS is true, every merge is an official release.
+      # Empty makes this an official release: npm "latest" and a full GitHub
+      # Release. Otherwise it is a test build: this dist-tag and a prerelease.
       NPM_DIST_TAG: ${{ vars.RELEASE_CHANNELS == 'true' && 'beta' || '' }}
-      PRERELEASE: ${{ vars.RELEASE_CHANNELS == 'true' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -333,7 +333,7 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
             --draft \
-            --prerelease="${PRERELEASE}" \
+            ${NPM_DIST_TAG:+--prerelease} \
             --title "Baton ${RELEASE_TAG}" \
             --notes-file release-notes/release-notes.md \
             "${upload_paths[@]}"
