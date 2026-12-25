@@ -617,10 +617,10 @@ Startup first drops credential env values (see `--env` above) from every task
 record and pending task request written before that rule existed, so nothing
 on disk carries them and a re-claimed request inherits them from the current
 service environment. A restart does not respawn live sessions or tasks. Tasks
-are supervised again. Sessions keep running: on Unix the new supervisor finds
-them only through their durable records, while on Windows it also reopens their
-Job Objects. A live process keeps the environment it started
-with: rotating or revoking a credential for those takes stopping and
+are supervised again. Sessions keep running, but on Unix the new supervisor
+does not track them: `service status`, `stop` and `teardown` act on them by the
+PID in their durable records. On Windows the new supervisor also reopens their
+Job Objects. A live process keeps the environment it started with: rotating or revoking a credential for those takes stopping and
 relaunching the session from a clean environment (`mat baton restart
 <session>` in my-ai-team). A
 record that fails to parse as JSON — e.g. truncated by a crash mid-write — is
