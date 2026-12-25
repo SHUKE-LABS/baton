@@ -912,6 +912,17 @@ pub(super) fn session_liveness(record: &SessionRecord) -> (Liveness, Option<i64>
     (liveness, None)
 }
 
+/// Whether the recorded `serve` process itself is live. Unlike
+/// [`session_liveness`], descendants that survive it in the session's Job
+/// Object do not count: they do not hold its inbox lock.
+pub(super) fn serve_process_liveness(record: &SessionRecord) -> Liveness {
+    classify_record(
+        process_probe(record.pid),
+        record.started_at.as_deref(),
+        Some(|| Liveness::Dead),
+    )
+}
+
 fn task_liveness(record: &TaskRecord) -> (Liveness, Option<i64>) {
     let liveness = record_liveness(
         record.pid,
@@ -2970,6 +2981,89 @@ mod tests {
                 .is_none()
         );
         assert_alive_then_kill(&mut child, &job, "forced stop");
+        let _ = fs::remove_dir_all(control);
+    }
+
+    /// Holds the lock of `control`'s test inbox as another `serve` would, and
+    /// returns the inbox with the lock.
+    fn hold_inbox(control: &Path) -> (PathBuf, File) {
+        let inbox = control.join("inbox");
+        fs::create_dir_all(&inbox).expect("create inbox");
+        let lock = File::create(inbox.join("serve.lock")).expect("create inbox lock");
+        lock.lock().expect("hold inbox lock");
+        (inbox, lock)
+    }
+
+    /// #477: a record whose `serve` is dead sends no stop request to the
+    /// inbox's current holder, even while the record's job has descendants.
+    #[test]
+    fn stop_of_a_dead_serve_writes_no_stop_request() {
+        let _guard = serialize_forks_and_locks();
+        for force in [false, true] {
+            let control = temp_control("dead-shared-inbox");
+            let (inbox, lock) = hold_inbox(&control);
+            // The recorded PID belongs to another process, so `serve` is
+            // gone, but its job still has a live member.
+            let (mut descendant, job, job_name) = spawn_live_task_child(&control, "descendant");
+            let mut record = session_record(
+                std::process::id(),
+                Some(OTHER_PROCESS_KEY.to_string()),
+                Some(job_name),
+            );
+            record.spec.inbox = inbox.display().to_string();
+            assert_eq!(is_session_alive(&record), Liveness::Live);
+            assert_eq!(serve_process_liveness(&record), Liveness::Dead);
+            write_session_record(&control, &record).expect("write session");
+
+            let stopped = execute_stop(&control, "svc-test", force, &mut Vec::new());
+            let _ = terminate_job(&job);
+            let _ = descendant.wait();
+
+            stopped.expect("stop the dead session");
+            assert!(
+                !inbox.join("serve.stop").exists(),
+                "force={force}: the holder is not asked to stop"
+            );
+            assert!(
+                read_session_record(&control, "svc-test")
+                    .expect("read session")
+                    .is_none(),
+                "force={force}: the dead session's record is removed"
+            );
+            drop(lock);
+            let _ = fs::remove_dir_all(control);
+        }
+    }
+
+    /// #477: a record whose process cannot be identified, here because it has
+    /// no creation key, is kept and the inbox's holder is not asked to stop.
+    #[test]
+    fn stop_of_an_unidentified_serve_writes_no_stop_request_and_keeps_the_record() {
+        let _guard = serialize_forks_and_locks();
+        let control = temp_control("unidentified-shared-inbox");
+        let (inbox, lock) = hold_inbox(&control);
+        let mut record = session_record(std::process::id(), None, None);
+        record.spec.inbox = inbox.display().to_string();
+        assert_eq!(is_session_alive(&record), Liveness::Unresolved);
+        write_session_record(&control, &record).expect("write session");
+
+        let error = execute_stop(&control, "svc-test", false, &mut Vec::new())
+            .expect_err("an unidentified session is not stopped")
+            .to_string();
+
+        assert!(
+            error.contains("could not determine whether its process")
+                && error.contains(&record.spec.inbox),
+            "the error names the reason and the inbox: {error}"
+        );
+        assert!(!inbox.join("serve.stop").exists());
+        assert!(
+            read_session_record(&control, "svc-test")
+                .expect("read session")
+                .is_some(),
+            "the record is kept"
+        );
+        drop(lock);
         let _ = fs::remove_dir_all(control);
     }
 

@@ -6731,6 +6731,106 @@ fn service_start_returns_a_live_inbox_and_refuses_a_second_session_on_it() {
     assert_eq!(session_entries(&control), entries);
 }
 
+/// Issue #477: stopping the record of a dead session leaves the live session
+/// that now serves the same inbox alone. Stopping that live one still works.
+#[cfg(unix)]
+#[test]
+fn service_stop_of_a_dead_session_spares_the_live_one_on_its_inbox() {
+    let root = TempMailbox::new("service-stop-shared-inbox");
+    let control = root.path.join("control");
+    let inbox = root.path.join("inbox");
+    let _guard = start_guarded_service(&control);
+    let start = || {
+        let start = start_session_bounded(&root.path, Duration::from_secs(10), &[]);
+        assert!(
+            start.status.success(),
+            "service start succeeds; stderr: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        let id = String::from_utf8_lossy(&start.stdout).trim().to_string();
+        let status = service_status(&control);
+        let pid = status["sessions"]
+            .as_array()
+            .and_then(|sessions| sessions.iter().find(|session| session["id"] == id.as_str()))
+            .and_then(|session| session["pid"].as_u64())
+            .expect("status reports the session's PID") as u32;
+        (id, pid)
+    };
+    let stop = |id: &str, extra: &[&str]| {
+        let stop = run_baton_bounded(
+            &root.path,
+            "service-stop",
+            Duration::from_secs(20),
+            |command| {
+                command.args(["service", "stop", "--session", id, "--control"]);
+                command.arg(&control).args(extra);
+            },
+        );
+        assert!(
+            stop.status.success(),
+            "service stop succeeds; stderr: {}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+    };
+
+    for (round, extra) in [&[][..], &["--force"][..]].into_iter().enumerate() {
+        let (dead, dead_pid) = start();
+        assert_eq!(
+            unsafe { libc::kill(dead_pid as libc::pid_t, libc::SIGKILL) },
+            0
+        );
+        let deadline = integration_test_deadline();
+        while process_is_live(dead_pid) || baton::mailbox::serve_live(&inbox).expect("probe inbox")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the killed serve releases its inbox"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let (live, live_pid) = start();
+        stop(&dead, extra);
+        assert!(
+            !inbox.join("serve.stop").exists(),
+            "no stop request is left in the shared inbox"
+        );
+
+        let key = format!("svc-shared-inbox-{round}");
+        let request = MessageEnvelope::new(
+            key.as_str(),
+            "conv-svc-shared-inbox",
+            "agent-a",
+            "agent-b",
+            MessageKind::Request,
+            "are you still there",
+            1_700_000_000_000,
+        );
+        baton::mailbox::deliver_to(&inbox, &request).expect("deliver to the live session");
+        let answer = root.path.join("outbox").join(format!("{key}.json"));
+        let deadline = integration_test_deadline();
+        while !answer.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the live session still answers after the dead one is stopped"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let status = service_status(&control);
+        assert_eq!(status["sessions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(status["sessions"][0]["id"], live.as_str());
+        assert_eq!(status["sessions"][0]["pid"], live_pid);
+        assert_eq!(status["sessions"][0]["liveness"], "live");
+
+        stop(&live, extra);
+        assert!(
+            !process_is_live(live_pid),
+            "a live session is still stopped"
+        );
+        assert_eq!(service_status(&control)["sessions"], serde_json::json!([]));
+    }
+}
+
 /// Issue #464: a `serve` that neither exits nor takes its inbox lock still
 /// gets a session id once the startup wait ends, and its record was written
 /// before that wait. Reading a FIFO as the registry blocks `serve` there.

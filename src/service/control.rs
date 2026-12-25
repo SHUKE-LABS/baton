@@ -29,9 +29,9 @@ use super::*;
 use super::imp::{
     JobHandle, active_job_processes, assign_job_to_child, cleanup_liveness_after_pid_signal,
     create_job, force_terminate_record_job, fresh_job_name, is_task_alive, open_job,
-    record_job_available, recorded_start_identity, resume_initial_thread, session_liveness,
-    spawn_serve_child, spawn_start_key_ok, terminate_job, terminate_record_job_or_pid,
-    wait_while_alive, wait_while_task_alive,
+    record_job_available, recorded_start_identity, resume_initial_thread, serve_process_liveness,
+    session_liveness, spawn_serve_child, spawn_start_key_ok, terminate_job,
+    terminate_record_job_or_pid, wait_while_alive, wait_while_task_alive,
 };
 #[cfg(unix)]
 use super::imp::{
@@ -1458,6 +1458,16 @@ pub(super) struct CleanupResidue {
     pub(super) disposition: CleanupDisposition,
 }
 
+impl CleanupResidue {
+    /// Whether this is a session kept because its `serve` could not be
+    /// identified, which leaves the holder of its inbox unknown too.
+    fn inbox_holder_unknown(&self) -> bool {
+        self.kind == "session"
+            && self.liveness == Liveness::Unresolved
+            && self.disposition == CleanupDisposition::Kept
+    }
+}
+
 /// What cleanup did with a record it could not simply finish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CleanupDisposition {
@@ -2344,8 +2354,17 @@ pub(super) fn cleanup_residue_line(item: &CleanupResidue) -> String {
     };
     match item.disposition {
         CleanupDisposition::Kept => format!(
-            "baton cleanup kept {}: id={} pid={} liveness={} recorded_argv={:?}",
-            item.kind, item.id, item.pid, liveness, item.argv
+            "baton cleanup kept {}: id={} pid={} liveness={} recorded_argv={:?}{}",
+            item.kind,
+            item.id,
+            item.pid,
+            liveness,
+            item.argv,
+            if item.inbox_holder_unknown() {
+                " -- could not determine whether this process holds the session's inbox"
+            } else {
+                ""
+            }
         ),
         CleanupDisposition::DroppedUnsignalled => format!(
             "baton cleanup dropped {}: id={} pid={} liveness={} recorded_argv={:?} -- not signalled; record dropped",
@@ -2420,8 +2439,16 @@ fn execute_stop_local(
         Some(record) => {
             let residue = stop_session_record(&mut admission, &record, force)?;
             finish_cleanup(&residue, |_| {
+                let state = if residue.iter().any(CleanupResidue::inbox_holder_unknown) {
+                    format!(
+                        "was kept: could not determine whether its process (pid {}) holds the inbox {}",
+                        record.pid, record.spec.inbox
+                    )
+                } else {
+                    "remains live or unresolved".to_string()
+                };
                 format!(
-                    "session {session} remains live or unresolved; --force drops records whose identity cannot be proved without signalling them"
+                    "session {session} {state}; --force drops records whose identity cannot be proved without signalling them"
                 )
             })?;
             writeln!(out, "stopped session {session}").map_err(io_err)
@@ -2644,8 +2671,13 @@ pub(super) fn stop_session_record_with_wait(
     // Claimed before the first `unlocked_wait`, so admission can tell a
     // still-live owner that is nonetheless committed to stopping.
     let _stopping = SessionStopGuard::claim(control, &record.id)?;
-    let _ = mailbox::request_stop(&record.spec.inbox);
     let mut liveness = is_session_alive(&record);
+    // The inbox may by now be served by another session. A live `serve` holds
+    // its inbox lock until it exits, so only a record whose own process is
+    // proved live may address the lock's holder.
+    if liveness == Liveness::Live {
+        let _ = mailbox::request_stop(&record.spec.inbox);
+    }
     let mut forced = None;
     if force {
         // A `Dead` leader (gone or zombie) can still head a process group
@@ -2712,7 +2744,12 @@ pub(super) fn stop_session_record_with_wait(
     // Claimed before the first `unlocked_wait`, so admission can tell a
     // still-live owner that is nonetheless committed to stopping.
     let _stopping = SessionStopGuard::claim(control, &record.id)?;
-    let _ = mailbox::request_stop(&record.spec.inbox);
+    // The inbox may by now be served by another session. A live `serve` holds
+    // its inbox lock until it exits, so only a record whose own process is
+    // proved live may address the lock's holder.
+    if serve_process_liveness(&record) == Liveness::Live {
+        let _ = mailbox::request_stop(&record.spec.inbox);
+    }
     let mut liveness = is_session_alive(&record);
     let mut forced = None;
     if force {

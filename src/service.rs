@@ -8462,6 +8462,103 @@ mod imp {
             }
         }
 
+        /// Holds the lock of `dir`'s test inbox as another `serve` would, and
+        /// returns the inbox with the lock.
+        fn hold_inbox(dir: &Path) -> (std::path::PathBuf, File) {
+            let inbox = dir.join("inbox");
+            fs::create_dir_all(&inbox).expect("create inbox");
+            let lock = File::create(inbox.join("serve.lock")).expect("create inbox lock");
+            lock.lock().expect("hold inbox lock");
+            (inbox, lock)
+        }
+
+        /// #477: a record whose `serve` is dead sends no stop request to the
+        /// inbox's current holder.
+        #[test]
+        fn stop_of_a_dead_serve_writes_no_stop_request() {
+            let _guard = serialize_forks_and_locks();
+            for force in [false, true] {
+                let dir = TempDir::new("dead-shared-inbox");
+                let (inbox, _lock) = hold_inbox(&dir.path);
+                let record = SessionRecord {
+                    id: "svc-dead".to_string(),
+                    spec: spec(&inbox.display().to_string(), "/tmp/out"),
+                    pid: u32::MAX - 1,
+                    started_at: None,
+                    start_epoch_secs: None,
+                    stderr_path: String::new(),
+                };
+                write_session_record(&dir.path, &record).expect("write session");
+
+                execute_stop(&dir.path, "svc-dead", force, &mut Vec::new())
+                    .expect("stop the dead session");
+
+                assert!(
+                    !inbox.join("serve.stop").exists(),
+                    "force={force}: the holder is not asked to stop"
+                );
+                assert!(
+                    read_session_record(&dir.path, "svc-dead")
+                        .expect("read session")
+                        .is_none(),
+                    "force={force}: the dead session's record is removed"
+                );
+            }
+        }
+
+        /// #477: a record whose process cannot be identified is kept, and the
+        /// inbox's holder is not asked to stop. An argv that is not UTF-8
+        /// makes a record without a start key unidentifiable.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn stop_of_an_unidentified_serve_writes_no_stop_request_and_keeps_the_record() {
+            use std::os::unix::ffi::OsStrExt;
+
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("unidentified-shared-inbox");
+            let (inbox, _lock) = hold_inbox(&dir.path);
+            let mut child = Command::new("sh")
+                .args(["-c", "read _"])
+                .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+                .stdin(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn session stand-in");
+            let record = SessionRecord {
+                id: "svc-unidentified".to_string(),
+                spec: spec(&inbox.display().to_string(), "/tmp/out"),
+                pid: child.id(),
+                started_at: None,
+                start_epoch_secs: None,
+                stderr_path: String::new(),
+            };
+            let liveness = is_session_alive(&record);
+            write_session_record(&dir.path, &record).expect("write session");
+
+            let stopped = execute_stop(&dir.path, "svc-unidentified", false, &mut Vec::new());
+            let untouched = child.try_wait().expect("poll stand-in").is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+
+            assert_eq!(liveness, Liveness::Unresolved);
+            let error = stopped
+                .expect_err("an unidentified session is not stopped")
+                .to_string();
+            assert!(
+                error.contains("could not determine whether its process")
+                    && error.contains(&record.spec.inbox),
+                "the error names the reason and the inbox: {error}"
+            );
+            assert!(!inbox.join("serve.stop").exists());
+            assert!(untouched, "the process is not signalled");
+            assert!(
+                read_session_record(&dir.path, "svc-unidentified")
+                    .expect("read session")
+                    .is_some(),
+                "the record is kept"
+            );
+        }
+
         /// #382: a legacy session record with no start key whose argv
         /// rescue matches an unrelated live process is dropped by
         /// `--force` without signalling that process, and reported.
