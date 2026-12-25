@@ -482,6 +482,65 @@ fn start_session(guard: &ServiceGuard) -> String {
     session
 }
 
+/// Issue #464: a session that dies at startup, or whose inbox is already
+/// served, fails the start and leaves no session behind.
+#[test]
+fn windows_service_start_reports_startup_failures() {
+    let guard = start_service();
+    let control = guard.control.to_str().unwrap();
+    let start = |inbox: &Path, extra: &[&str]| {
+        let outbox = guard.root.join("session-outbox");
+        let mut args = vec!["service", "start", "--control", control];
+        args.extend(["--inbox", inbox.to_str().unwrap()]);
+        args.extend(["--outbox", outbox.to_str().unwrap()]);
+        args.extend(["--agent-cmd", "cmd.exe"]);
+        args.extend(extra);
+        baton(&args)
+    };
+    let sessions = || {
+        let output = baton(&["service", "status", "--control", control]);
+        let status: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("service status is JSON");
+        status["sessions"].clone()
+    };
+    let entries = || match fs::read_dir(guard.control.join("sessions")) {
+        Ok(entries) => entries.count(),
+        Err(_) => 0,
+    };
+
+    let missing = guard.root.join("missing.json");
+    let dead = start(
+        &guard.root.join("dead-inbox"),
+        &["--role", "a", "--registry", missing.to_str().unwrap()],
+    );
+    let stderr = String::from_utf8_lossy(&dead.stderr);
+    assert!(!dead.status.success(), "a dead session is not a success");
+    assert!(
+        stderr.contains("exited during startup (exit code: "),
+        "the error holds the exit status: {stderr}"
+    );
+    assert_eq!(sessions(), serde_json::json!([]));
+    assert_eq!(entries(), 0, "the failed start leaves no record");
+
+    let session = start_session(&guard);
+    let inbox = guard.root.join("session-inbox");
+    let before = sessions();
+    let entries_before = entries();
+    let held = start(&inbox, &[]);
+    let stderr = String::from_utf8_lossy(&held.stderr);
+    assert!(!held.status.success(), "a held inbox is refused");
+    assert!(
+        stderr.contains("already holds the inbox") && stderr.contains(inbox.to_str().unwrap()),
+        "the error names the inbox: {stderr}"
+    );
+    let after = sessions();
+    assert_eq!(after.as_array().map(Vec::len), Some(1));
+    assert_eq!(after[0]["id"], session.as_str());
+    assert_eq!(after[0]["liveness"], "live");
+    assert_eq!(after[0]["pid"], before[0]["pid"]);
+    assert_eq!(entries(), entries_before);
+}
+
 /// Polls `task status` until the task leaves `running`, returning its
 /// terminal state, exit code, and elapsed milliseconds. Giving up panics
 /// with every status change seen and [`ServiceGuard::describe_task`].

@@ -45,8 +45,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(windows)]
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 use crate::mailbox;
@@ -87,6 +86,12 @@ pub(super) const CONTROL_INFO_FILE: &str = "service.info.json";
 pub(super) const POLL_INTERVAL_MS: u64 = 100;
 /// Bound on how long `Start` waits for a live `Run` to answer.
 pub(super) const START_AWAIT_MS: u64 = 10_000;
+/// Bound on how long `Run` watches a new session's startup before it answers
+/// the start request. Must stay well below [`START_AWAIT_MS`] and
+/// [`CONTROL_RELEASE_TIMEOUT_MS`]: `Run` does nothing else meanwhile.
+const STARTUP_WAIT_MS: u64 = 2_000;
+/// Interval between startup checks of a new session.
+const STARTUP_POLL_MS: u64 = 20;
 /// Bound on how long a namespace-side status/stop/task request waits for the
 /// host `Run` loop. Stop can consume STOP_GRACE_MS + KILL_GRACE_MS twice
 /// before it writes its response, so this must exceed that whole ladder.
@@ -922,13 +927,57 @@ fn reject_start_request(
     )
 }
 
-/// Spawns the requested session, persists its [`SessionRecord`], and
-/// answers the request with its session id.
+/// Rejection text for a start on an inbox that a live `serve` already holds.
+/// A probe that fails is not a refusal: the new `serve` meets the same fault
+/// and reports it.
+fn held_inbox_error(spec: &SessionSpec) -> Option<String> {
+    mailbox::serve_holds(&spec.inbox)
+        .unwrap_or(false)
+        .then(|| format!("another baton serve already holds the inbox {}", spec.inbox))
+}
+
+/// Watches a just-spawned `serve` until it holds its inbox lock, which it
+/// takes after its other startup steps, or until [`STARTUP_WAIT_MS`] passes.
+/// Returns the exit status if it exited first.
 ///
-/// An admission failure after the request is claimed — a spawn failure, a
-/// post-spawn corroboration failure, a record-write failure — is answered
-/// as an error response and reported as `Ok(None)`; only a failure to
-/// deliver a response at all is propagated as `Err`.
+/// Readiness needs two live reads in a row, because another probe's instant
+/// hold can make one read live. A failed probe or `try_wait` counts as "not
+/// known yet", so the caller keeps tracking the child.
+fn startup_exit(child: &mut Child, inbox: &str) -> Option<ExitStatus> {
+    let deadline = Instant::now() + Duration::from_millis(STARTUP_WAIT_MS);
+    let mut was_live = false;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        let live = mailbox::serve_live(inbox).unwrap_or(false);
+        if (live && was_live) || Instant::now() >= deadline {
+            return None;
+        }
+        was_live = live;
+        std::thread::sleep(Duration::from_millis(STARTUP_POLL_MS));
+    }
+}
+
+/// The last non-empty line of a session's stderr log, if it has one.
+#[cfg(unix)]
+fn last_stderr_line(path: &Path) -> Option<String> {
+    let data = fs::read(path).ok()?;
+    String::from_utf8_lossy(&data)
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// Spawns the requested session, persists its [`SessionRecord`], watches its
+/// startup, and answers the request with its session id.
+///
+/// An admission failure after the request is claimed — an inbox already
+/// served, a spawn failure, a post-spawn corroboration failure, a record-write
+/// failure, an exit during startup — is answered as an error response and
+/// reported as `Ok(None)`; only a failure to deliver a response at all is
+/// propagated as `Err`.
 #[cfg(unix)]
 pub(super) fn handle_start_request(
     control: &Path,
@@ -943,6 +992,9 @@ pub(super) fn handle_start_request(
     })?;
     if let Err(err) = ensure_spawnable(&spec) {
         return reject_start_request(control, request_id, admission::admission_error_text(&err));
+    }
+    if let Some(error) = held_inbox_error(&spec) {
+        return reject_start_request(control, request_id, error);
     }
     let session_id = fresh_session_id();
     let log_dir = session_logs_dir(control, &session_id);
@@ -998,6 +1050,18 @@ pub(super) fn handle_start_request(
         let _ = fs::remove_dir_all(&log_dir);
         return reject_start_request(control, request_id, admission::admission_error_text(&err));
     }
+    // The record is already durable here, so a supervisor crash during the
+    // wait leaves no untracked process.
+    if let Some(status) = startup_exit(&mut child, &record.spec.inbox) {
+        let mut error = format!("baton serve exited during startup ({status})");
+        if let Some(line) = last_stderr_line(&stderr_path) {
+            error.push_str(": ");
+            error.push_str(&line);
+        }
+        let _ = remove_session_record(control, &record.id);
+        let _ = fs::remove_dir_all(&log_dir);
+        return reject_start_request(control, request_id, error);
+    }
     let respond = write_start_response(
         control,
         request_id,
@@ -1016,13 +1080,14 @@ pub(super) fn handle_start_request(
     Ok(Some((record, child)))
 }
 
-/// Spawns the requested session, persists its [`SessionRecord`], and
-/// answers the request with its session id.
+/// Spawns the requested session, persists its [`SessionRecord`], watches its
+/// startup, and answers the request with its session id.
 ///
-/// An admission failure after the request is claimed — a job/spawn failure, a
-/// post-spawn corroboration failure, a record-write failure — is answered as
-/// an error response and reported as `Ok(None)`; only a failure to deliver a
-/// response at all is propagated as `Err`.
+/// An admission failure after the request is claimed — an inbox already
+/// served, a job/spawn failure, a post-spawn corroboration failure, a
+/// record-write failure, an exit during startup — is answered as an error response and
+/// reported as `Ok(None)`; only a failure to deliver a response at all is
+/// propagated as `Err`.
 #[cfg(windows)]
 pub(super) fn handle_start_request(
     control: &Path,
@@ -1037,6 +1102,9 @@ pub(super) fn handle_start_request(
     })?;
     if let Err(err) = ensure_spawnable(&spec) {
         return reject_start_request(control, request_id, admission::admission_error_text(&err));
+    }
+    if let Some(error) = held_inbox_error(&spec) {
+        return reject_start_request(control, request_id, error);
     }
     let job_name = fresh_job_name("session");
     let job = match create_job(&job_name, false) {
@@ -1097,6 +1165,17 @@ pub(super) fn handle_start_request(
         let _ = terminate_job(&job);
         let _ = child.wait();
         return reject_start_request(control, request_id, admission::admission_error_text(&err));
+    }
+    // The record is already durable here, so a supervisor crash during the
+    // wait leaves no untracked process.
+    if let Some(status) = startup_exit(&mut child, &record.spec.inbox) {
+        let _ = terminate_job(&job);
+        let _ = remove_session_record(control, &record.id);
+        return reject_start_request(
+            control,
+            request_id,
+            format!("baton serve exited during startup ({status})"),
+        );
     }
     let respond = write_start_response(
         control,

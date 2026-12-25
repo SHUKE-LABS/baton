@@ -6347,6 +6347,176 @@ fn service_session_captures_daemon_stderr_in_status_path() {
     assert!(run_status.success(), "service run exits 0 on teardown");
 }
 
+/// Starts `service run` on `control` and waits until it is live.
+#[cfg(unix)]
+fn start_guarded_service(control: &Path) -> IntegrationProcessGuard {
+    let mut guard = IntegrationProcessGuard::new(control.to_path_buf());
+    let mut run = Command::new(env!("CARGO_BIN_EXE_baton"));
+    run.args(["service", "run", "--control", control.to_str().unwrap()]);
+    run.stdout(Stdio::null()).stderr(Stdio::null());
+    guard.track(run.spawn().expect("spawn baton service run"));
+    for _ in 0..200 {
+        if service_status(control)["service_running"] == true {
+            return guard;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("baton service run did not report live in time");
+}
+
+#[cfg(unix)]
+fn service_status(control: &Path) -> serde_json::Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["service", "status", "--control", control.to_str().unwrap()])
+        .output()
+        .expect("run baton service status");
+    serde_json::from_slice(&out.stdout).unwrap_or_default()
+}
+
+/// Runs `service start` for a session on `root/inbox`.
+#[cfg(unix)]
+fn start_session_bounded(root: &Path, timeout: Duration, extra: &[&str]) -> Output {
+    run_baton_bounded(root, "service-start", timeout, |command| {
+        command.args(["service", "start", "--control"]);
+        command.arg(root.join("control"));
+        command.arg("--inbox").arg(root.join("inbox"));
+        command.arg("--outbox").arg(root.join("outbox"));
+        command.args(["--poll-ms", "20", "--agent-cmd", "true"]);
+        command.args(extra);
+    })
+}
+
+/// Names under `control/sessions/`: a record file and a log directory for
+/// each session.
+#[cfg(unix)]
+fn session_entries(control: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(control.join("sessions")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.expect("read sessions entry").file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Issue #464: a `serve` that dies at startup fails the start with the reason
+/// from its stderr, and leaves no session behind.
+#[cfg(unix)]
+#[test]
+fn service_start_reports_a_session_that_dies_at_startup() {
+    let root = TempMailbox::new("service-start-dies");
+    let control = root.path.join("control");
+    let _guard = start_guarded_service(&control);
+
+    let missing = root.path.join("missing.json");
+    let start = start_session_bounded(
+        &root.path,
+        Duration::from_secs(5),
+        &["--role", "a", "--registry", missing.to_str().unwrap()],
+    );
+    let stderr = String::from_utf8_lossy(&start.stderr);
+    assert!(!start.status.success(), "a dead session is not a success");
+    assert!(start.stdout.is_empty(), "no session id is printed");
+    assert!(
+        stderr.contains("exited during startup")
+            && stderr.contains("routing registry could not be read"),
+        "the error names the exit and its reason: {stderr}"
+    );
+
+    let status = service_status(&control);
+    assert_eq!(status["service_running"], true);
+    assert_eq!(status["sessions"], serde_json::json!([]));
+    assert_eq!(session_entries(&control), Vec::<String>::new());
+}
+
+/// Issue #464: a started session already serves its inbox when `service
+/// start` returns, and a second start on that inbox is refused without
+/// touching the first session.
+#[cfg(unix)]
+#[test]
+fn service_start_returns_a_live_inbox_and_refuses_a_second_session_on_it() {
+    let root = TempMailbox::new("service-start-held");
+    let control = root.path.join("control");
+    let inbox = root.path.join("inbox");
+    let _guard = start_guarded_service(&control);
+
+    let first = start_session_bounded(&root.path, Duration::from_secs(10), &[]);
+    let mailbox = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["status", "--mailbox", inbox.to_str().unwrap()])
+        .output()
+        .expect("run baton status");
+    assert!(
+        first.status.success(),
+        "the first start succeeds; stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let mailbox: serde_json::Value =
+        serde_json::from_slice(&mailbox.stdout).expect("status is JSON");
+    assert_eq!(mailbox["daemon"], "live");
+    let before = service_status(&control);
+    let entries = session_entries(&control);
+
+    let second = start_session_bounded(&root.path, Duration::from_secs(10), &[]);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(!second.status.success(), "a held inbox is refused");
+    assert!(second.stdout.is_empty(), "no session id is printed");
+    assert!(
+        stderr.contains("already holds the inbox") && stderr.contains(inbox.to_str().unwrap()),
+        "the error names the inbox: {stderr}"
+    );
+
+    let after = service_status(&control);
+    assert_eq!(after["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after["sessions"][0]["liveness"], "live");
+    assert_eq!(after["sessions"][0]["id"], before["sessions"][0]["id"]);
+    assert_eq!(after["sessions"][0]["pid"], before["sessions"][0]["pid"]);
+    assert!(after["sessions"][0]["pid"].is_u64(), "status reports a PID");
+    assert_eq!(session_entries(&control), entries);
+}
+
+/// Issue #464: a `serve` that neither exits nor takes its inbox lock still
+/// gets a session id once the startup wait ends, and its record was written
+/// before that wait. Reading a FIFO as the registry blocks `serve` there.
+#[cfg(unix)]
+#[test]
+fn service_start_admits_a_session_that_is_still_starting() {
+    let root = TempMailbox::new("service-start-slow");
+    let control = root.path.join("control");
+    let fifo = root.path.join("registry.fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(made.success(), "mkfifo creates the registry FIFO");
+    let _guard = start_guarded_service(&control);
+
+    let start = start_session_bounded(
+        &root.path,
+        Duration::from_secs(10),
+        &["--role", "a", "--registry", fifo.to_str().unwrap()],
+    );
+    assert!(
+        start.status.success(),
+        "a slow start is still a start; stderr: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let id = String::from_utf8_lossy(&start.stdout).trim().to_string();
+    let record = control.join("sessions").join(format!("{id}.json"));
+    let age = std::fs::metadata(&record)
+        .and_then(|meta| meta.modified())
+        .expect("the session record exists")
+        .elapsed()
+        .expect("the record was written in the past");
+    assert!(
+        age >= Duration::from_millis(1_900),
+        "the record was written before the 2 s wait, not after it: {age:?}"
+    );
+    assert!(
+        !root.path.join("inbox").join("serve.lock").exists(),
+        "the session never reached its inbox lock"
+    );
+    assert_eq!(service_status(&control)["sessions"][0]["liveness"], "live");
+}
+
 /// Issue #136 regression: a task request can be written before `service run`
 /// exits, but must not be replayed after the submitting client observes that
 /// the supervisor never admitted it. The test holds the short-lived admission
