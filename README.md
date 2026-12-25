@@ -112,6 +112,10 @@ baton install               # installs to ~/.local/bin
 baton install --prefix /usr/local/bin
 ```
 
+On Unix, a global npm upgrade is safe while `baton service run` is live. The
+running service keeps the old version until it is restarted; see
+[Upgrading the `baton` binary under a live service](docs/service.md#upgrading-the-baton-binary-under-a-live-service-unix).
+
 Running the shim without a native binary in place prints a one-time hint to
 re-run `baton install`. Supervised or service deployments (systemd, launchd,
 or a process manager like `mat`) should point at the installed native binary

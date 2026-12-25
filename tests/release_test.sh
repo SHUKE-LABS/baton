@@ -889,6 +889,79 @@ NODE
     fi
 )
 
+test_npm_install_over_running_binary() (
+    set -euo pipefail
+    local repo version shim prefix service_pid failure code status
+    repo="$(mktemp -d)"
+    service_pid=""
+    trap '[[ -z "${service_pid}" ]] || kill "${service_pid}" 2>/dev/null || true; rm -rf "${repo}"' EXIT
+    version="0.6.0"
+
+    if [[ "$(node -p 'process.platform')" == 'win32' ]]; then
+        return 0
+    fi
+
+    make_npm_archive_fixture "${repo}" "${version}"
+    release_npm_stage_packages "${version}" "${repo}/dist" "${repo}/npm-packages"
+    link_npm_shim_node_modules "${repo}"
+    shim="${repo}/npm-packages/baton/bin/baton.js"
+    prefix="${repo}/prefix"
+    mkdir -p "${prefix}"
+
+    # A script would not do: only a running native executable is write-protected.
+    # Bash is one that does not care what its file is called.
+    cp "$(command -v bash)" "${prefix}/baton"
+    mkfifo "${repo}/request"
+    # shellcheck disable=SC2016 # expanded by the copied bash
+    "${prefix}/baton" -c ': >"$1"; read -r line; printf "%s" "${line}" >"$2"' \
+        baton "${repo}/ready" "${repo}/reply" <>"${repo}/request" &
+    service_pid="$!"
+    for _ in {1..100}; do
+        [[ -e "${repo}/ready" ]] && break
+        sleep 0.1
+    done
+    [[ -e "${repo}/ready" ]] || fail "the old binary did not start"
+
+    node "${shim}" install --prefix "${prefix}"
+    assert_eq "baton ${version}" "$("${prefix}/baton" --version)" \
+        "install replaces a running binary"
+    assert_eq "baton" "$(ls -A "${prefix}")" "a successful install leaves no temporary file"
+
+    kill -0 "${service_pid}" || fail "the old process must survive the install"
+    printf 'still here\n' >"${repo}/request"
+    wait "${service_pid}"
+    service_pid=""
+    assert_eq "still here" "$(cat "${repo}/reply")" "the old process keeps working"
+
+    for failure in copyFileSync:ENOSPC renameSync:EACCES; do
+        code="${failure#*:}"
+        printf '#!/bin/sh\nprintf "baton 0.0.1\\n"\n' >"${prefix}/baton"
+        chmod +x "${prefix}/baton"
+        status=0
+        node - "${shim}" "${prefix}" "${failure%:*}" "${code}" \
+            >"${repo}/failed-output" 2>&1 <<'NODE' || status="$?"
+const fs = require('fs');
+const [shim, prefix, method, code] = process.argv.slice(2);
+fs[method] = (source, dest) => {
+  // A copy that fails part-way leaves a truncated file at its destination.
+  if (method === 'copyFileSync') fs.writeFileSync(dest, 'partial');
+  throw Object.assign(new Error(`${code}: injected`), { code });
+};
+process.exit(require(shim).installNativeBinary(['--prefix', prefix]));
+NODE
+        assert_eq "1" "${status}" "install reports a failed ${failure}"
+        assert_eq "baton 0.0.1" "$("${prefix}/baton" --version)" \
+            "the previous binary survives a failed ${failure}"
+        assert_eq "baton" "$(ls -A "${prefix}")" "a failed ${failure} leaves no temporary file"
+        if [[ "${code}" == 'EACCES' ]]; then
+            grep -q 'sudo' "${repo}/failed-output" || fail "EACCES message mentions sudo"
+        else
+            grep -q "${code}: injected" "${repo}/failed-output" || \
+                fail "a failed ${failure} reports its cause"
+        fi
+    done
+)
+
 test_npm_install_hint() (
     set -euo pipefail
     local repo version shim home_dir host_platform expected_version marker output dest
@@ -1638,6 +1711,7 @@ tests=(
     test_release_workflow_channels
     test_release_workflow_promotion_never_builds
     test_npm_install_verb
+    test_npm_install_over_running_binary
     test_npm_install_hint
     test_release_docs_consistency_and_stale_detection
     test_existing_v0_1_0_head_is_not_retagged
