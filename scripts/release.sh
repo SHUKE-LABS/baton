@@ -884,7 +884,7 @@ release_npm_wait_served() {
 # failure, so a failed publish on a rerun is left for the caller's wait to
 # decide. On the first attempt every failure is final.
 release_npm_publish_package() {
-    local package="${1}" version="${2}" tarball_dir="${3}" interval="${4}"
+    local package="${1}" version="${2}" tarball_dir="${3}" interval="${4}" dist_tag="${5}"
     local tarball="shukelabs-${package}-${version}.tgz" served=0
 
     release_npm_is_served "${package}" "${version}" "${interval}" || served="$?"
@@ -897,7 +897,7 @@ release_npm_publish_package() {
         *) return 1 ;;
     esac
 
-    if npm publish --access public --ignore-scripts "./${tarball_dir}/${tarball}"; then
+    if npm publish --access public ${dist_tag:+--tag "${dist_tag}"} --ignore-scripts "./${tarball_dir}/${tarball}"; then
         printf 'published: @shukelabs/%s@%s\n' "${package}" "${version}"
         return 0
     fi
@@ -915,9 +915,9 @@ release_npm_publish_package() {
 # makes packages visible in any order, so publish order alone would let an
 # install get the new root without its native binary. The tarball directory
 # must be relative to the current directory. One deadline covers the whole
-# command.
+# command. Without a dist-tag, npm moves "latest" to the published version.
 release_npm_publish_packages() {
-    local version="${1:-}" tarball_dir="${2:-}" package
+    local version="${1:-}" tarball_dir="${2:-}" dist_tag="${3:-}" package
     local package_key _target _os _cpu _archive _binary
     local interval="${BATON_NPM_POLL_INTERVAL:-15}"
     local deadline="$(( SECONDS + ${BATON_NPM_WAIT_LIMIT:-1800} ))"
@@ -936,15 +936,132 @@ release_npm_publish_packages() {
     done
 
     for package in "${platforms[@]}"; do
-        release_npm_publish_package "${package}" "${version}" "${tarball_dir}" "${interval}" || return 1
+        release_npm_publish_package "${package}" "${version}" "${tarball_dir}" "${interval}" \
+            "${dist_tag}" || return 1
     done
     release_npm_wait_served "${version}" "${interval}" "${deadline}" "${platforms[@]}" || return 1
 
-    release_npm_publish_package baton "${version}" "${tarball_dir}" "${interval}" || return 1
+    release_npm_publish_package baton "${version}" "${tarball_dir}" "${interval}" "${dist_tag}" || return 1
     # The first attempt ends here: npm accepted the root. On a rerun the publish
     # may have failed, so only the registry can confirm the root.
     (( ${GITHUB_RUN_ATTEMPT:-1} > 1 )) || return 0
     release_npm_wait_served "${version}" "${interval}" "${deadline}" baton
+}
+
+# Return 0 when npm serves all six packages at the version, 1 when one is
+# missing, and 2 when the registry gives no clear answer.
+release_npm_is_complete() {
+    local version="${1}" package served
+    local package_key _target _os _cpu _archive _binary
+    local interval="${BATON_NPM_POLL_INTERVAL:-15}"
+    local -a packages=(baton)
+
+    while IFS='|' read -r package_key _target _os _cpu _archive _binary; do
+        packages+=("baton-${package_key}")
+    done < <(release_npm_platform_rows)
+    for package in "${packages[@]}"; do
+        served=0
+        release_npm_is_served "${package}" "${version}" "${interval}" || served="$?"
+        (( served == 0 )) || return "${served}"
+    done
+}
+
+# Print the version npm's "latest" dist-tag names.
+release_npm_latest_version() {
+    local registry="${BATON_NPM_REGISTRY:-https://registry.npmjs.org}" version=""
+
+    version="$(curl -sf --retry 4 --max-time 20 \
+        "${registry}/-/package/@shukelabs%2fbaton/dist-tags" | \
+        node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).latest')" || version=""
+    release_validate_version "${version}" || {
+        printf '::error::could not determine the npm latest version\n' >&2
+        return 1
+    }
+    printf '%s\n' "${version}"
+}
+
+# Print the versions that have a published GitHub Release, highest first. The
+# release workflow takes a Release out of draft as its last step, so a draft or
+# a missing Release marks a run that did not finish.
+release_published_versions() {
+    local listing="" draft tag
+
+    listing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+        --jq '.[] | "\(.draft) \(.tag_name)"')" || {
+        printf '::error::could not list the GitHub Releases\n' >&2
+        return 1
+    }
+    while read -r draft tag; do
+        [[ "${draft}" == 'false' ]] || continue
+        release_is_valid_tag "${tag}" || continue
+        printf '%s\n' "${tag#v}"
+    done <<<"${listing}" | sort -rV
+}
+
+# Print the version to promote: the named one, or else the newest complete one.
+# An unclear registry answer fails instead of falling back to an older version.
+release_select_promotion() {
+    local requested="${1:-}" versions="" version complete
+
+    versions="$(release_published_versions)" || return 1
+    if [[ -n "${requested}" ]]; then
+        release_validate_version "${requested}" || return 1
+        grep -qxF -- "${requested}" <<<"${versions}" || {
+            printf '::error::v%s has no published GitHub Release\n' "${requested}" >&2
+            return 1
+        }
+        versions="${requested}"
+    fi
+
+    while IFS= read -r version; do
+        [[ -n "${version}" ]] || continue
+        complete=0
+        release_npm_is_complete "${version}" || complete="$?"
+        case "${complete}" in
+            0)
+                printf '%s\n' "${version}"
+                return 0
+                ;;
+            1) printf 'incomplete on npm: %s\n' "${version}" >&2 ;;
+            *) return 1 ;;
+        esac
+    done <<<"${versions}"
+    printf '::error::no complete version to promote\n' >&2
+    return 1
+}
+
+# Make an already published version the official release: npm "latest" and the
+# latest GitHub Release. Only the root package needs the dist-tag, because it
+# pins exact platform-package versions. Both current values are read before
+# either is changed, and each is changed only if it differs, so a rerun
+# finishes a promotion that stopped halfway.
+release_promote() {
+    local requested="${1:-}" version="" npm_latest="" github_latest=""
+
+    [[ -n "${GITHUB_REPOSITORY:-}" ]] || {
+        printf 'release: GITHUB_REPOSITORY is required\n' >&2
+        return 1
+    }
+    version="$(release_select_promotion "${requested#v}")" || return 1
+    npm_latest="$(release_npm_latest_version)" || return 1
+    github_latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" || {
+        printf '::error::could not determine the latest GitHub Release\n' >&2
+        return 1
+    }
+
+    if [[ "${npm_latest}" == "${version}" ]]; then
+        printf 'npm latest is already %s\n' "${version}"
+    else
+        npm dist-tag add "@shukelabs/baton@${version}" latest || return 1
+        printf 'npm latest: %s -> %s\n' "${npm_latest}" "${version}"
+    fi
+    if [[ "${github_latest}" == "v${version}" ]]; then
+        printf 'the latest GitHub Release is already v%s\n' "${version}"
+    else
+        gh release edit "v${version}" --repo "${GITHUB_REPOSITORY}" \
+            --prerelease=false --latest || return 1
+        printf 'latest GitHub Release: %s -> v%s\n' "${github_latest}" "${version}"
+    fi
 }
 
 release_create_tag() {
@@ -1257,7 +1374,8 @@ usage:
   scripts/release.sh stage-npm-packages <version> <archive-dir> <output-dir>
   scripts/release.sh verify-npm-packages <version> <package-dir>
   scripts/release.sh npm-checksums <tarball-dir> <checksum-path>
-  scripts/release.sh publish-npm-packages <version> <relative-tarball-dir>
+  scripts/release.sh publish-npm-packages <version> <relative-tarball-dir> [dist-tag]
+  scripts/release.sh promote [version]
   scripts/release.sh generate-changelog [output-path]
   scripts/release.sh generate-release-notes <tag>
 EOF
@@ -1299,7 +1417,10 @@ release_main() {
             release_npm_write_checksums "${1:-}" "${2:-}"
             ;;
         publish-npm-packages)
-            release_npm_publish_packages "${1:-}" "${2:-}"
+            release_npm_publish_packages "${1:-}" "${2:-}" "${3:-}"
+            ;;
+        promote)
+            release_promote "${1:-}"
             ;;
         generate-changelog)
             release_generate_changelog "${1:-CHANGELOG.md}"

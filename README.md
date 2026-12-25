@@ -90,6 +90,11 @@ npm install --global @shukelabs/baton
 baton --version
 ```
 
+This installs the official release, which moves at most once a day unless an
+urgent fix is promoted. To try the newest test build of `main`, run
+`npm i -g @shukelabs/baton@beta`; see
+[release channels](docs/versioning.md#release-channels).
+
 The supported npm platforms are Linux x64 and arm64, macOS x64 and arm64, and
 Windows x64. Unsupported operating-system or CPU combinations fail with a
 clear platform-not-supported message rather than selecting a wrong-architecture

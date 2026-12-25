@@ -3,9 +3,21 @@ name: release
 on:
   push:
     branches: [main, master]
+  # Both promote an existing version; neither tags, builds or publishes. They
+  # live here because npm's trusted publisher is bound to this file name.
+  schedule:
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to promote (e.g. 0.23.1); empty promotes the newest complete one
+        required: false
+        default: ""
 
+# A group keeps one queued run and cancels the older one, so promotions need
+# their own group: in a shared one they could cancel a queued merge release.
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ github.event_name == 'push' && github.ref_name || 'promote' }}
   cancel-in-progress: false
 
 permissions:
@@ -13,6 +25,8 @@ permissions:
 
 jobs:
   tag:
+    # build and publish need this job, so they run only for a push as well.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -174,6 +188,9 @@ jobs:
       id-token: write
     env:
       RELEASE_TAG: ${{ needs.tag.outputs.tag }}
+      # Unless RELEASE_CHANNELS is true, every merge is an official release.
+      NPM_DIST_TAG: ${{ vars.RELEASE_CHANNELS == 'true' && 'beta' || '' }}
+      PRERELEASE: ${{ vars.RELEASE_CHANNELS == 'true' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -289,7 +306,7 @@ jobs:
           # Waits up to 30 minutes for npm to serve every platform package
           # before it publishes the root. If it hits that limit, re-run the
           # failed job: packages that npm already serves are skipped.
-          bash scripts/release.sh publish-npm-packages "${RELEASE_TAG#v}" npm-tarballs
+          bash scripts/release.sh publish-npm-packages "${RELEASE_TAG#v}" npm-tarballs "${NPM_DIST_TAG}"
 
       - name: Stage and publish release
         shell: bash
@@ -316,9 +333,36 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
             --draft \
+            --prerelease="${PRERELEASE}" \
             --title "Baton ${RELEASE_TAG}" \
             --notes-file release-notes/release-notes.md \
             "${upload_paths[@]}"
           gh release edit "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             --draft=false
+
+  promote:
+    if: github.event_name != 'push' && vars.RELEASE_CHANNELS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Node.js and npm registry
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Upgrade npm for dist-tag over OIDC
+        run: npm install -g npm@^11.21.0
+
+      - name: Promote to the official release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTE_VERSION: ${{ inputs.version }}
+        run: bash scripts/release.sh promote "${PROMOTE_VERSION}"

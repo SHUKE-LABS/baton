@@ -299,10 +299,10 @@ test_npm_publish_path_is_unambiguous() (
         fail "release.yml must not call npm publish itself"
     fi
     assert_eq "1" \
-        "$(grep -c 'npm publish --access public --ignore-scripts' "${script}")" \
+        "$(grep -c 'npm publish --access public' "${script}")" \
         "exactly one npm publish invocation in release.sh"
 
-    publish_line="$(grep 'npm publish --access public --ignore-scripts' "${script}")"
+    publish_line="$(grep 'npm publish --access public' "${script}")"
     path_expr="${publish_line#*--ignore-scripts }"
     path_expr="${path_expr%%;*}"
     read -r path_expr <<<"${path_expr}"
@@ -352,7 +352,7 @@ test_npm_publish_path_is_unambiguous() (
 # <repo>/accepted marks a version npm already accepted; like npm, the stub
 # refuses to publish it again.
 start_fake_npm() {
-    local repo="${1}" package waited=0
+    local repo="${1}" package
 
     mkdir -p "${repo}/plan" "${repo}/accepted" "${repo}/bin" "${repo}/npm-tarballs"
     : >"${repo}/events"
@@ -373,6 +373,7 @@ if [[ ! -f "${tarball}" || -e "${root}/accepted/${package}" ]] || \
 fi
 : >"${root}/accepted/${package}"
 echo "publish ${package}" >>"${root}/events"
+echo "$*" >>"${root}/publish-args"
 STUB
     chmod +x "${repo}/bin/npm"
 
@@ -406,6 +407,13 @@ server.listen(0, '127.0.0.1', () => {
 });
 setTimeout(() => process.exit(1), 120000);
 NODE
+    run_fake_registry "${repo}"
+}
+
+# Start <repo>/registry.js and wait until it has written its port.
+run_fake_registry() {
+    local repo="${1}" waited=0
+
     node "${repo}/registry.js" "${repo}" >/dev/null 2>&1 &
     FAKE_NPM_PID="$!"
     while [[ ! -s "${repo}/port" ]]; do
@@ -423,14 +431,14 @@ stop_fake_npm() {
 
 # Run the publish command against the fake; output goes to <repo>/output.
 run_fake_npm_publish() {
-    local repo="${1}" attempt="${2}" limit="${3}"
+    local repo="${1}" attempt="${2}" limit="${3}" dist_tag="${4:-}"
 
     (cd "${repo}" && PATH="${repo}/bin:${PATH}" \
         GITHUB_RUN_ATTEMPT="${attempt}" \
         BATON_NPM_REGISTRY="http://127.0.0.1:$(cat "${repo}/port")" \
         BATON_NPM_POLL_INTERVAL=0.1 BATON_NPM_WAIT_LIMIT="${limit}" \
         NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 \
-        bash "${ROOT}/scripts/release.sh" publish-npm-packages 1.2.3 npm-tarballs) \
+        bash "${ROOT}/scripts/release.sh" publish-npm-packages 1.2.3 npm-tarballs "${dist_tag}") \
         >"${repo}/output" 2>&1
 }
 
@@ -540,6 +548,217 @@ rerun, platform refused|2|1|baton-linux-x64|reject|within the limit
 rerun, root refused|2|1|baton|reject|within the limit
 registry error|1|600|baton-linux-x64|error|could not determine
 CASES
+)
+
+test_npm_publish_dist_tag() (
+    set -euo pipefail
+    local repo dist_tag flags package expected
+    for dist_tag in '' beta; do
+        repo="$(mktemp -d)"
+        start_fake_npm "${repo}"
+        trap 'stop_fake_npm "${repo}"' EXIT
+        flags="--access public${dist_tag:+ --tag ${dist_tag}} --ignore-scripts"
+        expected=""
+        for package in "${NPM_PLATFORMS[@]}" baton; do
+            expected+="publish ${flags} ./npm-tarballs/shukelabs-${package}-1.2.3.tgz"$'\n'
+        done
+        run_fake_npm_publish "${repo}" 1 30 "${dist_tag}" || \
+            fail "publish failed: $(cat "${repo}/output")"
+        assert_eq "${expected%$'\n'}" "$(cat "${repo}/publish-args")" \
+            "npm arguments with dist-tag '${dist_tag}'"
+        stop_fake_npm "${repo}"
+        trap - EXIT
+    done
+)
+
+# A fake registry with npm and gh stubs for promotions. <repo>/npm holds one
+# "<package>@<version>" per served package version, <repo>/broken the versions
+# whose lookup answers 500, <repo>/npm-latest the "latest" dist-tag, and
+# <repo>/releases one "<draft> <tag>" per GitHub Release. The stubs log every
+# call that would change something to <repo>/changes and refuse all but the two
+# a promotion may make.
+start_fake_promotion() {
+    local repo="${1}" version package
+
+    mkdir -p "${repo}/bin"
+    : >"${repo}/changes"
+    : >"${repo}/broken"
+    for version in 1.9.0 1.10.0 1.11.0; do
+        for package in "${NPM_PLATFORMS[@]}" baton; do
+            printf '%s@%s\n' "${package}" "${version}"
+        done
+    done >"${repo}/npm"
+    # Listed out of order, and 1.9.0 sorts after 1.10.0 as plain text.
+    printf '%s\n' 'false v1.9.0' 'false v1.11.0' 'false nightly' 'false v1.10.0' \
+        >"${repo}/releases"
+    echo 1.9.0 >"${repo}/npm-latest"
+    echo v1.9.0 >"${repo}/github-latest"
+
+    cat >"${repo}/bin/npm" <<'STUB'
+#!/usr/bin/env bash
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+echo "npm $*" >>"${root}/changes"
+[[ "$1 $2" == 'dist-tag add' ]]
+STUB
+    cat >"${repo}/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+case "$*" in
+    'api --paginate repos/owner/repo/releases?per_page=100 --jq '*) cat "${root}/releases" ;;
+    'api repos/owner/repo/releases/latest --jq .tag_name') cat "${root}/github-latest" ;;
+    *)
+        echo "gh $*" >>"${root}/changes"
+        [[ "$1 $2" == 'release edit' ]]
+        ;;
+esac
+STUB
+    chmod +x "${repo}/bin/npm" "${repo}/bin/gh"
+
+    cat >"${repo}/registry.js" <<'NODE'
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const root = process.argv[2];
+const lines = (name) => fs.readFileSync(path.join(root, name), 'utf8').split('\n');
+const server = http.createServer((request, response) => {
+  const match = /^\/@shukelabs\/([^/]+)\/([^/]+)$/.exec(request.url);
+  let status = 404;
+  let body = '';
+  if (request.url === '/-/package/@shukelabs%2fbaton/dist-tags') {
+    const latest = lines('npm-latest')[0];
+    if (latest) {
+      status = 200;
+      body = JSON.stringify({ beta: '9.9.9', latest });
+    }
+  } else if (match && lines('broken').includes(match[2])) {
+    status = 500;
+  } else if (match && lines('npm').includes(`${match[1]}@${match[2]}`)) {
+    status = 200;
+  }
+  response.writeHead(status);
+  response.end(body);
+});
+server.listen(0, '127.0.0.1', () => {
+  fs.writeFileSync(path.join(root, 'port.tmp'), String(server.address().port));
+  fs.renameSync(path.join(root, 'port.tmp'), path.join(root, 'port'));
+});
+setTimeout(() => process.exit(1), 120000);
+NODE
+    run_fake_registry "${repo}"
+}
+
+run_fake_promotion() {
+    local repo="${1}"
+    shift
+
+    PATH="${repo}/bin:${PATH}" GITHUB_REPOSITORY=owner/repo \
+        BATON_NPM_REGISTRY="http://127.0.0.1:$(cat "${repo}/port")" \
+        BATON_NPM_POLL_INTERVAL=0.1 NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 \
+        bash "${ROOT}/scripts/release.sh" promote "$@" >"${repo}/output" 2>&1
+}
+
+NPM_PROMOTE='npm dist-tag add @shukelabs/baton@%s latest'
+GITHUB_PROMOTE='gh release edit v%s --repo owner/repo --prerelease=false --latest'
+
+# Each case edits the fixture, then names the version promoted on each side;
+# "-" means that side is not touched.
+test_promote_selects_the_version() (
+    set -euo pipefail
+    local repo case_name setup requested npm_version github_version expected
+    while IFS='|' read -r case_name setup requested npm_version github_version; do
+        repo="$(mktemp -d)"
+        start_fake_promotion "${repo}"
+        trap 'stop_fake_npm "${repo}"' EXIT
+        (cd "${repo}" && eval "${setup}")
+        run_fake_promotion "${repo}" "${requested}" || \
+            fail "${case_name}: promotion failed: $(cat "${repo}/output")"
+        expected=""
+        # shellcheck disable=SC2059
+        [[ "${npm_version}" == '-' ]] || \
+            expected+="$(printf "${NPM_PROMOTE}" "${npm_version}")"$'\n'
+        # shellcheck disable=SC2059
+        [[ "${github_version}" == '-' ]] || \
+            expected+="$(printf "${GITHUB_PROMOTE}" "${github_version}")"$'\n'
+        assert_eq "${expected%$'\n'}" "$(cat "${repo}/changes")" "${case_name}"
+        stop_fake_npm "${repo}"
+        trap - EXIT
+    done <<'CASES'
+newest complete|:||1.11.0|1.11.0
+newest lacks a platform package|sed -i.bak /baton-win32-x64@1.11.0/d npm||1.10.0|1.10.0
+newest lacks the root|sed -i.bak /^baton@1.11.0/d npm||1.10.0|1.10.0
+newest release is a draft|echo "true v1.12.0" >>releases; sed s/1.11.0/1.12.0/ npm >more; cat more >>npm||1.11.0|1.11.0
+already latest|echo 1.11.0 >npm-latest; echo v1.11.0 >github-latest||-|-
+npm moved, GitHub did not|echo 1.11.0 >npm-latest||-|1.11.0
+GitHub moved, npm did not|echo v1.11.0 >github-latest||1.11.0|-
+named version|:|1.10.0|1.10.0|1.10.0
+named version with a v|:|v1.10.0|1.10.0|1.10.0
+named version older than latest|echo 1.11.0 >npm-latest; echo v1.11.0 >github-latest|1.9.0|1.9.0|1.9.0
+CASES
+)
+
+test_promote_failures_change_nothing() (
+    set -euo pipefail
+    local repo case_name setup requested message status
+    while IFS='|' read -r case_name setup requested message; do
+        repo="$(mktemp -d)"
+        start_fake_promotion "${repo}"
+        trap 'stop_fake_npm "${repo}"' EXIT
+        (cd "${repo}" && eval "${setup}")
+        status=0
+        run_fake_promotion "${repo}" "${requested}" || status="$?"
+        (( status != 0 )) || fail "${case_name}: expected a non-zero status"
+        grep -qF -- "${message}" "${repo}/output" || \
+            fail "${case_name}: unexpected output: $(cat "${repo}/output")"
+        assert_eq "" "$(cat "${repo}/changes")" "${case_name}: nothing changed"
+        stop_fake_npm "${repo}"
+        trap - EXIT
+    done <<'CASES'
+unclear answer for the newest|echo 1.11.0 >broken||could not determine whether npm serves
+unclear npm latest|: >npm-latest||could not determine the npm latest version
+unclear GitHub latest|rm github-latest||could not determine the latest GitHub Release
+release listing fails|rm releases||could not list the GitHub Releases
+nothing complete|: >npm||no complete version to promote
+named version is incomplete|sed -i.bak /baton-linux-x64@1.10.0/d npm|1.10.0|no complete version to promote
+named version is a draft|echo "true v1.12.0" >>releases|1.12.0|v1.12.0 has no published GitHub Release
+named version is unknown|:|7.7.7|v7.7.7 has no published GitHub Release
+named version is malformed|:|1.10|invalid version
+CASES
+)
+
+# Print one job of release.yml, without comments.
+release_workflow_job() {
+    awk -v job="  ${1}:" '
+        /^  [a-z]/ { inside = ($0 == job) }
+        inside && !/^ *#/
+    ' "${ROOT}/.github/workflows/release.yml"
+}
+
+test_release_workflow_promotion_never_builds() (
+    set -euo pipefail
+    local job promote
+    grep -qxF "    if: github.event_name == 'push'" <<<"$(release_workflow_job tag)" || \
+        fail "the tag job must run only for a push"
+    # GitHub skips a job whose needed job was skipped, unless it has its own if.
+    grep -qxF '    needs: tag' <<<"$(release_workflow_job build)" || fail "build must need tag"
+    grep -qxF '    needs: [tag, build]' <<<"$(release_workflow_job publish)" || \
+        fail "publish must need tag and build"
+    for job in build publish; do
+        if grep -q '^    if:' <<<"$(release_workflow_job "${job}")"; then
+            fail "${job} must not override the skipped tag job"
+        fi
+    done
+
+    promote="$(release_workflow_job promote)"
+    grep -qxF "    if: github.event_name != 'push' && vars.RELEASE_CHANNELS == 'true'" \
+        <<<"${promote}" || fail "promote must be armed and must not run for a push"
+    assert_eq '        run: bash scripts/release.sh promote "${PROMOTE_VERSION}"' \
+        "$(grep -F 'release.sh' <<<"${promote}")" "promote runs only the promote command"
+    if grep -qE 'needs:|git |cargo|npm publish|gh release' <<<"${promote}"; then
+        fail "promote must not tag, build or publish"
+    fi
+    grep -qxF "  group: release-\${{ github.event_name == 'push' && github.ref_name || 'promote' }}" \
+        "${ROOT}/.github/workflows/release.yml" || \
+        fail "promotions need their own concurrency group"
 )
 
 test_npm_install_verb() (
@@ -1369,6 +1588,10 @@ tests=(
     test_npm_publish_rerun_finishes_a_partial_publish
     test_npm_publish_rerun_accepts_a_root_published_earlier
     test_npm_publish_failures_are_not_success
+    test_npm_publish_dist_tag
+    test_promote_selects_the_version
+    test_promote_failures_change_nothing
+    test_release_workflow_promotion_never_builds
     test_npm_install_verb
     test_npm_install_hint
     test_release_docs_consistency_and_stale_detection
