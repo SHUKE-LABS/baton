@@ -4206,6 +4206,7 @@ fn ring_command(registry: &Path, roster: &str, max_turns: usize) -> Command {
 
 /// The run-independent part of each trail line: ids and timestamps differ
 /// between runs. Panics on a line that is not complete JSON.
+#[cfg(unix)]
 fn trail_turns(trail: &str) -> Vec<[String; 4]> {
     trail
         .lines()
