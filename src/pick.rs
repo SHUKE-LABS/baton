@@ -16,7 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
 use crossterm::style::Print;
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -34,6 +36,7 @@ use crate::message::MessageKind;
 use crate::roles::{self, RolesHome};
 use crate::service::{self, SessionLiveness, SessionView};
 
+const TITLE_START: &str = "baton pick  —  ";
 const MAX_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_TAIL_LINES: usize = 28;
 const MAX_CELL_WIDTH: usize = 96;
@@ -126,12 +129,20 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(terminal_error("enter alternate screen", err));
         }
+        // crossterm reports pastes only on Unix. The picker works without
+        // them, so a failure here is no reason to stop.
+        if cfg!(unix) {
+            let _ = execute!(out, EnableBracketedPaste);
+        }
         Ok(Self)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if cfg!(unix) {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
+        }
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
     }
@@ -188,6 +199,8 @@ struct PickerModel {
     selected: usize,
     screen: Screen,
     compose_body: String,
+    /// The id of the session the message is for. The selection can move to
+    /// another session when this one's record disappears.
     compose_target: Option<String>,
     notice: Option<String>,
     /// What the latest refresh could not read.
@@ -306,8 +319,26 @@ impl PickerModel {
         self.rows.get(self.selected)
     }
 
+    /// The session the message is for, while its record exists.
+    fn compose_row(&self) -> Option<&SessionRow> {
+        let target = self.compose_target.as_deref()?;
+        self.rows.iter().find(|row| row.view.id == target)
+    }
+
     fn handle_input(&mut self, event: Event) -> bool {
-        let Event::Key(key) = event else { return false };
+        let key = match event {
+            Event::Key(key) => key,
+            Event::Paste(text) => {
+                if self.screen == Screen::Compose {
+                    // Terminals send a pasted line end as CR.
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    self.compose_body.push_str(&text);
+                    self.notice = None;
+                }
+                return false;
+            }
+            _ => return false,
+        };
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return false;
         }
@@ -327,7 +358,7 @@ impl PickerModel {
             Screen::Tail => match key.code {
                 KeyCode::Esc => self.screen = Screen::List,
                 KeyCode::Char('q') => return true,
-                KeyCode::Char('m') => {
+                KeyCode::Char('m') if self.selected_row().is_some() => {
                     self.compose_body.clear();
                     self.compose_target = self.selected_row().map(|row| row.view.id.clone());
                     self.notice = None;
@@ -370,33 +401,27 @@ impl PickerModel {
             return;
         }
 
-        let body = std::mem::take(&mut self.compose_body);
-        match self.send_message(body) {
+        match self.send_message(self.compose_body.clone()) {
             Ok(message_id) => {
                 let target = self
-                    .compose_target
-                    .as_deref()
-                    .and_then(|id| self.rows.iter().find(|row| row.view.id == id))
+                    .compose_row()
                     .map(|row| short_label(&row.view, 2 * MIN_LABEL_WIDTH))
                     .unwrap_or_else(|| "selected session".to_string());
                 self.notice = Some(format!("sent {message_id} to {target}"));
+                self.compose_body.clear();
+                self.compose_target = None;
+                self.screen = Screen::Tail;
             }
+            // The operator keeps the text and decides what to do with it.
             Err(err) => self.notice = Some(format!("send failed: {}", short_error(&err))),
         }
-        self.compose_target = None;
-        self.screen = Screen::Tail;
     }
 
     fn send_message(&self, body: String) -> Result<String> {
-        let target = self
-            .compose_target
-            .as_deref()
-            .ok_or_else(|| BatonError::Config("no session is selected".to_string()))?;
-        let row = self
-            .rows
-            .iter()
-            .find(|row| row.view.id == target)
-            .ok_or_else(|| BatonError::Config(format!("session {target} no longer exists")))?;
+        let row = self.compose_row().ok_or_else(|| {
+            let target = self.compose_target.as_deref().unwrap_or_default();
+            BatonError::Config(format!("session {target} no longer exists"))
+        })?;
         let inbox = PathBuf::from(&row.view.spec.inbox);
         let mut envelope = build_send_envelope(
             &SendSource::Body(body),
@@ -576,19 +601,29 @@ impl PickerModel {
     }
 
     fn render_compose(&self, width: u16, height: u16) -> Vec<String> {
-        let Some(row) = self.selected_row() else {
-            return vec!["No session selected.  Esc cancels the message.".to_string()];
+        let title = match self.compose_row() {
+            Some(row) => session_title(&row.view, width),
+            None => format!(
+                "{TITLE_START}{} (no longer exists)",
+                self.compose_target.as_deref().unwrap_or_default()
+            ),
         };
         let mut lines = vec![
-            session_title(&row.view, width),
+            title,
             "Enter send  Esc cancel  Ctrl-C/Ctrl-Q quit".to_string(),
             String::new(),
-            format!("message: {}", self.compose_body),
         ];
-        if let Some(notice) = &self.notice {
-            lines.push(format!("error: {notice}"));
-        }
-        lines.truncate((height as usize).saturating_sub(1));
+        let error = self
+            .notice
+            .as_ref()
+            .map(|notice| format!("error: {notice}"));
+        // The operator types at the end of the message, so its last rows show.
+        // `frame` keeps the last row of the terminal free.
+        let room = (height as usize).saturating_sub(1 + lines.len() + error.iter().len());
+        let message = wrap(&format!("message: {}", self.compose_body), width as usize);
+        let start = message.len().saturating_sub(room.max(1));
+        lines.extend_from_slice(&message[start..]);
+        lines.extend(error);
         lines
     }
 }
@@ -628,12 +663,11 @@ fn short_label(view: &SessionView, max: usize) -> String {
 }
 
 fn session_title(view: &SessionView, width: u16) -> String {
-    let start = "baton pick  —  ";
     let end = format!(" / {}", view.id);
     // `fit` keeps the last cell free.
-    let room = (width as usize).saturating_sub(cells(start) + cells(&end) + 1);
+    let room = (width as usize).saturating_sub(cells(TITLE_START) + cells(&end) + 1);
     let label = short_label(view, room.max(MIN_LABEL_WIDTH));
-    format!("{start}{label}{end}")
+    format!("{TITLE_START}{label}{end}")
 }
 
 fn short_error(err: &BatonError) -> String {
@@ -922,6 +956,31 @@ fn fit(text: &str, width: usize) -> String {
     single_line(text, width.max(1))
 }
 
+/// Splits `text` at its line ends and into rows that `fit` leaves whole at
+/// `width` cells.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let budget = width.saturating_sub(1); // `fit` keeps the last cell free
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        for character in line.chars() {
+            let character = if character == '\t' { ' ' } else { character };
+            let Some(width) = char_cells(character) else {
+                continue;
+            };
+            if used + width > budget && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            used += width;
+            row.push(character);
+        }
+        rows.push(row);
+    }
+    rows
+}
+
 struct WatchState {
     watcher: RecommendedWatcher,
     watched: HashSet<PathBuf>,
@@ -1034,6 +1093,19 @@ mod tests {
             "e\u{301}e\u{301}…"
         );
         assert_eq!(single_line("❤\u{fe0f}❤\u{fe0f}", 3), "❤\u{fe0f}…");
+    }
+
+    #[test]
+    fn wrap_makes_rows_that_fit_leaves_whole() {
+        assert_eq!(wrap("abcd", 5), ["abcd"]);
+        assert_eq!(wrap("abcdefghi", 5), ["abcd", "efgh", "i"]);
+        assert_eq!(wrap("a\n\nb\n", 5), ["a", "", "b", ""]);
+        assert_eq!(wrap("a\tb\u{1b}[c", 6), ["a b[c"]);
+        // A wide character never straddles the edge.
+        assert_eq!(wrap("a中文字", 5), ["a中", "文字"]);
+        for row in wrap(&"a中e\u{301}❤\u{fe0f}".repeat(50), 9) {
+            assert_eq!(fit(&row, 9), row);
+        }
     }
 
     #[test]
@@ -1390,6 +1462,31 @@ mod tests {
     }
 
     #[test]
+    fn paste_is_text_in_compose_and_ignored_elsewhere() {
+        let root = temp_root("paste");
+        let mut model = model_with_row(&root, Some("role"), &root.join("inbox"));
+        let paste = || Event::Paste("q1\r\nm2\r3\n4".to_string());
+
+        assert!(!model.handle_input(paste()));
+        assert_eq!(model.screen, Screen::List);
+        open_tail(&mut model);
+        assert!(!model.handle_input(paste()));
+        assert_eq!(model.screen, Screen::Tail);
+        assert!(model.compose_body.is_empty());
+
+        for character in ['m', 'x'] {
+            model.handle_input(Event::Key(KeyEvent::new(
+                KeyCode::Char(character),
+                KeyModifiers::NONE,
+            )));
+        }
+        assert!(!model.handle_input(paste()));
+        assert_eq!(model.screen, Screen::Compose);
+        assert_eq!(model.compose_body, "xq1\nm2\n3\n4");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn empty_message_stays_in_compose_and_does_not_enqueue() {
         let root = temp_root("compose-empty");
         let inbox = root.join("inbox");
@@ -1429,7 +1526,8 @@ mod tests {
                 KeyCode::Enter,
                 KeyModifiers::NONE,
             )));
-            assert_eq!(dead.screen, Screen::Tail);
+            assert_eq!(dead.screen, Screen::Compose);
+            assert_eq!(dead.compose_body, "x");
             assert!(
                 dead.notice
                     .as_deref()
@@ -1473,7 +1571,8 @@ mod tests {
             KeyModifiers::NONE,
         )));
 
-        assert_eq!(model.screen, Screen::Tail);
+        assert_eq!(model.screen, Screen::Compose);
+        assert_eq!(model.compose_body, "x");
         assert!(
             model
                 .notice

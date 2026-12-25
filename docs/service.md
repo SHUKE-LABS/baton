@@ -263,7 +263,7 @@ baton service teardown [--control <dir>] [--force]
 - **`baton pick`** opens a native terminal picker for the same durable session
   records. It uses the default control directory described above unless
   `--control` is supplied. `↑`/`↓` and `j`/`k` move the selection; `Enter` opens
-  a bounded tail, `m` opens a one-line operator message prompt, `Enter` sends,
+  a bounded tail, `m` opens an operator message prompt, `Enter` sends,
   and `Esc` cancels composition or returns to the list. `q` exits outside
   composition, `Ctrl-C` or `Ctrl-Q` always exits, and inside composition `q` is
   message text. The list shows the session label, id, queue depth, and best-effort
@@ -275,6 +275,14 @@ baton service teardown [--control <dir>] [--force]
   fail-closed: it covers dead or unresolved service liveness, a stale claim,
   an absent mailbox daemon, a mailbox probe error, or a non-zero serve worker
   error streak.
+
+  The prompt accepts a multi-line paste: the lines become part of the text, and
+  only `Enter` sends it, as one message. This needs a terminal with bracketed
+  paste. Without it, and always on Windows, each pasted line end counts as
+  `Enter`. A paste outside the prompt is ignored. A text longer than the screen
+  shows its end. The text is cleared only by a successful send or `Esc`: after a
+  failed send, or when the session's record disappears, it stays in the prompt,
+  and `Enter` tries the same session again.
 
   The tail reads the newest per-role JSONL trail, persisted external-agent
   stderr, and the service session's captured stderr on Unix. A session without a
@@ -294,8 +302,8 @@ baton service teardown [--control <dir>] [--force]
   status probes an existing `serve.lock` only, so inspecting an absent mailbox
   remains side-effect free. A confirmed message is the explicit mutation: it uses the
   existing mailbox send path and requires the selected session's live daemon;
-  dead or unknown destinations show an inline error and leave the picker
-  running. The envelope's `from` and `origin` are `operator`. Its `to` is the
+  dead or unknown destinations show an inline error and leave the prompt
+  open. The envelope's `from` and `origin` are `operator`. Its `to` is the
   session's role, or the `baton send` default for a session without one.
 
   Process liveness is the host-side service truth. Because a Linux PID

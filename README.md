@@ -8,7 +8,7 @@ center of the design.
 
 ## Status
 
-The current blessed release is `v0.23.3`.
+The current blessed release is `v0.23.4`.
 
 Baton's default build is **harness-only**: it ships the agent-to-agent
 substrate — the `baton.message/v1` envelope, the file mailbox (`baton serve` /
@@ -156,7 +156,7 @@ Put the extracted executable on your `PATH`. On macOS, use
 If a Rust toolchain (≥ 1.89) is available, the from-source alternative is:
 
 ```bash
-cargo install --git https://github.com/shukebeta/baton --tag v0.23.3 --locked
+cargo install --git https://github.com/shukebeta/baton --tag v0.23.4 --locked
 ```
 
 This puts `baton` on your PATH. The `--locked` flag is **required**: without it
@@ -291,6 +291,10 @@ The default control directory is the same per-user service directory used by
 `m` to compose an operator message, `Enter` to send it, and `Esc` to cancel
 composition or return to the list. `q` quits outside composition, `Ctrl-C` or
 `Ctrl-Q` always quits, and inside composition `q` is ordinary message text.
+Pasted lines stay together as one message, which only `Enter` sends (not on
+Windows, where each pasted line end still counts as `Enter`). After a failed
+send, the text stays in the prompt with the error: `Enter` tries again and
+`Esc` discards it.
 `busy` means the live service has a live mailbox worker processing a claim;
 `idle` means it is live with no claim; `failed` covers dead or unverified
 service processes, stale claims, missing mailbox daemons, and a non-zero worker
