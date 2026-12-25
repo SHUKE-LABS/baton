@@ -246,6 +246,13 @@ pub struct TaskRecord {
     /// Highest milestone index already delivered (exclusive upper bound);
     /// `0` means none yet.
     pub delivered_milestones: usize,
+    /// Unix epoch milliseconds when the supervisor found the task past its
+    /// maximum duration, saved before the first timeout signal so a restarted
+    /// supervisor still reports `timeout` and keeps the same kill grace
+    /// period. `None` means no timeout was reached, or a record written
+    /// before this field was introduced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_at_ms: Option<u64>,
     /// Unix epoch milliseconds when the terminal callback was first
     /// successfully delivered; `None` means terminal delivery has not yet
     /// succeeded (or the task has not reached a terminal state).
@@ -441,6 +448,30 @@ mod tests {
         let json = serde_json::to_string(&original).expect("serializes");
         let back: TaskSpec = serde_json::from_str(&json).expect("parses");
         assert_eq!(original, back);
+    }
+
+    /// Records written before `timeout_at_ms` existed still load, and a task
+    /// without a timeout keeps writing the older shape.
+    #[test]
+    fn task_record_without_timeout_at_ms_loads() {
+        let json = serde_json::json!({
+            "id": "task-old",
+            "admission": "responded",
+            "spec": spec(vec![], 1_000),
+            "pid": 1,
+            "started_at": null,
+            "started_ms": 1,
+            "state": "running",
+            "exit_code": null,
+            "elapsed_ms": null,
+            "stdout_path": "",
+            "stderr_path": "",
+            "delivered_milestones": 0
+        });
+        let record: TaskRecord = serde_json::from_value(json).expect("older record loads");
+        assert_eq!(record.timeout_at_ms, None);
+        let written = serde_json::to_value(&record).expect("serializes");
+        assert!(written.get("timeout_at_ms").is_none());
     }
 
     #[test]

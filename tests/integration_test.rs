@@ -7269,6 +7269,147 @@ fn service_task_start_restoration_failure_retries_committed_record() {
     );
 }
 
+/// A timeout that cannot be saved is reported on the supervisor's stderr and
+/// the task is signalled all the same. The write failure comes from a
+/// read-only `tasks/` directory, so this test must not run as root.
+#[cfg(unix)]
+#[test]
+fn service_task_timeout_save_failure_is_reported_and_still_signals() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempMailbox::new("task-timeout-save-failure");
+    let control = root.path.join("control");
+    let tasks_dir = control.join("tasks");
+    let ready = root.path.join("task-ready");
+    let signalled = root.path.join("task-signalled");
+    let run_stderr = root.path.join("service-run.stderr");
+    let control_str = control.to_str().unwrap();
+    let mut cleanup = IntegrationProcessGuard::new(control.clone());
+    // Leaves time to make `tasks/` read-only before the limit is reached.
+    let max_duration = Duration::from_secs(5);
+    let wait_until = |condition: &dyn Fn() -> bool| {
+        let deadline = integration_test_deadline() + max_duration;
+        while !condition() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+
+    let mut run = Command::new(env!("CARGO_BIN_EXE_baton"));
+    run.args(["service", "run", "--control", control_str]);
+    run.stdout(Stdio::null());
+    run.stderr(Stdio::from(
+        File::create(&run_stderr).expect("create service-run stderr capture"),
+    ));
+    cleanup.track(run.spawn().expect("spawn baton service run"));
+    assert!(
+        wait_until(&|| {
+            let status = run_baton_bounded(
+                &root.path,
+                "service-status",
+                integration_test_deadline_duration(None),
+                |command| {
+                    command.args(["service", "status", "--control", control_str]);
+                },
+            );
+            String::from_utf8_lossy(&status.stdout).contains("\"service_running\":true")
+        }),
+        "service did not report live"
+    );
+
+    let session_start = run_baton_bounded(
+        &root.path,
+        "session-start",
+        integration_test_deadline_duration(None),
+        |command| {
+            command.args(["service", "start", "--control", control_str, "--inbox"]);
+            command.arg(root.path.join("session-inbox"));
+            command
+                .arg("--outbox")
+                .arg(root.path.join("session-outbox"));
+            command.args(["--agent-cmd", "sh", "--agent-arg", "-c", "--agent-arg"]);
+            command.arg("cat >/dev/null; sleep 30");
+        },
+    );
+    assert!(
+        session_start.status.success(),
+        "service start should succeed; stderr: {}",
+        String::from_utf8_lossy(&session_start.stderr)
+    );
+    let session_id = String::from_utf8_lossy(&session_start.stdout)
+        .trim()
+        .to_string();
+
+    let task_start = run_baton_bounded(
+        &root.path,
+        "task-start",
+        integration_test_deadline_duration(None),
+        |command| {
+            command.args(["task", "start", "--control", control_str]);
+            command.args(["--session", &session_id, "--command", "sh"]);
+            command.args(["--arg", "-c", "--arg"]);
+            command
+                .arg("trap 'touch \"$2\"; exit 0' TERM; touch \"$1\"; while :; do sleep 0.1; done");
+            command.args(["--arg", "sh", "--arg"]).arg(&ready);
+            command.arg("--arg").arg(&signalled);
+            command.arg("--max-duration-ms");
+            command.arg(max_duration.as_millis().to_string());
+            command.arg("--callback-inbox");
+            command.arg(root.path.join("callback"));
+        },
+    );
+    assert!(
+        task_start.status.success(),
+        "task start should succeed; stderr: {}",
+        String::from_utf8_lossy(&task_start.stderr)
+    );
+    let task_id = String::from_utf8_lossy(&task_start.stdout)
+        .trim()
+        .to_string();
+    let record = || -> serde_json::Value {
+        let bytes = std::fs::read(tasks_dir.join(format!("{task_id}.json"))).expect("read record");
+        serde_json::from_slice(&bytes).expect("task record is JSON")
+    };
+    assert!(
+        wait_until(&|| ready.exists() && record()["admission"] == "responded"),
+        "task did not become ready"
+    );
+
+    let set_mode = |mode| {
+        std::fs::set_permissions(&tasks_dir, std::fs::Permissions::from_mode(mode))
+            .expect("set tasks directory mode");
+    };
+    set_mode(0o555);
+    let unwritable = File::create(tasks_dir.join("probe")).is_err();
+    let early = record()["timeout_at_ms"].is_null() && !signalled.exists();
+    let was_signalled = wait_until(&|| signalled.exists());
+    let stderr = std::fs::read_to_string(&run_stderr).expect("read service-run stderr");
+    // Restored before any assertion so a failure can still be cleaned up.
+    set_mode(0o755);
+
+    assert!(unwritable, "this test must not run as root");
+    assert!(
+        early,
+        "the timeout was reached before the directory was read-only"
+    );
+    assert!(
+        was_signalled,
+        "the task was not signalled; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("could not save the timeout of task {task_id}")),
+        "the save failure was not reported; stderr: {stderr}"
+    );
+    assert!(
+        wait_until(&|| record()["state"] == "timeout"),
+        "the task did not end as timeout; record: {}",
+        record()
+    );
+}
+
 /// A client crash after its response acknowledgement is durable leaves a
 /// private claim that startup reconciliation can clean without replaying the
 /// response or task.

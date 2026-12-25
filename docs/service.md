@@ -642,7 +642,13 @@ member remains `running`; an unresolved group probe is retained and never
 treated as drained. Once the group is drained, no exit status can be
 recovered through this path, so the task is recorded as `failed` with
 `exit_code: null`; a timeout or cancellation remains `timeout` or `cancelled`
-when the supervisor initiated that outcome. On Windows, the equivalent Job
+when the supervisor initiated that outcome. A timeout is kept across a restart:
+the supervisor saves `timeout_at_ms` in the task record before it sends the
+first timeout signal. A restarted supervisor therefore records a task it finds
+dead as `timeout`, and kills one still live when the original two-second grace
+period ends. If the record cannot be saved, the supervisor warns on stderr and
+signals the task anyway; only a crash before a later save can then lose the
+timeout. On Windows, the equivalent Job
 Object active-process count continues to define the drain boundary while the
 recorded PID is still live. A missing Job Object no longer changes a matching
 *live* PID to `unresolved`; it only changes termination from tree-wide to

@@ -443,17 +443,16 @@ mod task_tick;
 #[cfg(unix)]
 mod imp {
     #[cfg(all(test, target_os = "linux"))]
-    use super::control::{
-        ADMISSION_LOCK_FILE, STOP_GRACE_MS, TASK_NEW_ID_PARSES, request_task_cancel_sentinel,
-    };
+    use super::control::{ADMISSION_LOCK_FILE, STOP_GRACE_MS, TASK_NEW_ID_PARSES};
     #[cfg(test)]
     use super::control::{
         AdmissionGuard, CONTROL_INFO_FILE, CONTROL_STOP_FILE, CleanupDisposition, ControlLiveness,
         KILL_GRACE_MS, SessionStopGuard, SessionStopMarker, TASK_CONFIRM_READS, TASK_FULL_LISTINGS,
         acquire_control_lock, await_start_response, execute_teardown_with_timeout,
         handle_start_request, probe_control, reap_session_tasks_with_wait, request_control_stop,
-        rescan_owned_tasks, session_logs_dir, stop_session_record_with_wait,
-        take_task_start_response, wait_for_control_release_with_timeout,
+        request_task_cancel_sentinel, rescan_owned_tasks, session_logs_dir,
+        stop_session_record_with_wait, take_task_start_response,
+        wait_for_control_release_with_timeout,
     };
     use super::control::{
         POLL_INTERVAL_MS, acquire_admission_lock, current_baton_exe, execute_outcome,
@@ -2219,6 +2218,7 @@ mod imp {
                 stdout_path: stdout_path.display().to_string(),
                 stderr_path: stderr_path.display().to_string(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(dir, &record).expect("write task record");
@@ -2257,6 +2257,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(dir, &record).expect("write terminal task record");
@@ -2745,6 +2746,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &stale).expect("write pre-restart record");
@@ -3221,6 +3223,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &terminal("task-1a", "svc-1")).expect("write task-1a");
@@ -3677,6 +3680,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &terminal("task-owned-1", "svc-1"))
@@ -3811,6 +3815,7 @@ mod imp {
                 stdout_path: stdout_path.display().to_string(),
                 stderr_path: stderr_path.display().to_string(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &task_record).expect("write terminal task record");
@@ -3883,6 +3888,7 @@ mod imp {
                 stdout_path: "/tmp/out.log".to_string(),
                 stderr_path: "/tmp/err.log".to_string(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &record).expect("write");
@@ -3929,6 +3935,7 @@ mod imp {
                     stdout_path: String::new(),
                     stderr_path: String::new(),
                     delivered_milestones: 0,
+                    timeout_at_ms: None,
                     terminal_delivered_at_ms: None,
                 };
                 write_task_record(&dir.path, &record).expect("write");
@@ -3964,6 +3971,7 @@ mod imp {
                     stdout_path: String::new(),
                     stderr_path: String::new(),
                     delivered_milestones: 0,
+                    timeout_at_ms: None,
                     terminal_delivered_at_ms: None,
                 };
                 write_task_record(&dir.path, &record).expect("write");
@@ -4098,6 +4106,7 @@ mod imp {
                     stdout_path: String::new(),
                     stderr_path: String::new(),
                     delivered_milestones: 0,
+                    timeout_at_ms: None,
                     terminal_delivered_at_ms: None,
                 };
                 write_task_record(&dir.path, &record).expect("write task record");
@@ -4182,6 +4191,7 @@ mod imp {
                     stdout_path: String::new(),
                     stderr_path: String::new(),
                     delivered_milestones: 0,
+                    timeout_at_ms: None,
                     terminal_delivered_at_ms: None,
                 };
                 write_task_record(&dir.path, &record).expect("write task record");
@@ -4258,6 +4268,7 @@ mod imp {
                 stdout_path: stdout_path.display().to_string(),
                 stderr_path: stderr_path.display().to_string(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &record).expect("write prepared task");
@@ -4364,6 +4375,7 @@ mod imp {
                 stdout_path: stdout_path.display().to_string(),
                 stderr_path: stderr_path.display().to_string(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &record).expect("write task record");
@@ -4653,6 +4665,7 @@ mod imp {
                 stdout_path: stdout_path.display().to_string(),
                 stderr_path: stderr_path.display().to_string(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
 
@@ -4809,6 +4822,7 @@ mod imp {
                 stdout_path: stdout_path.display().to_string(),
                 stderr_path: stderr_path.display().to_string(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -4894,6 +4908,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
 
@@ -6738,6 +6753,164 @@ mod imp {
             assert_terminal_task_event(&callback_inbox, "task-rehydrated-group");
         }
 
+        // -- Timeout kept across a supervisor loss ------------------------
+
+        /// Drops every piece of in-memory supervisor state for `running` and
+        /// returns the task as a restarted supervisor would see it.
+        fn restart_supervisor(
+            control: &Path,
+            running: RunningTask,
+            clock: &dyn Clock,
+        ) -> RunningTask {
+            let id = running.record.id.clone();
+            drop(running);
+            task_tick::rehydrate_tasks::<UnixServicePlatform>(
+                control,
+                clock,
+                DEFAULT_TASK_RETENTION_MS,
+                None,
+            )
+            .expect("rehydrate tasks")
+            .remove(&id)
+            .expect("task is rehydrated")
+        }
+
+        /// Spawns a `sleep` limited to 100 ms, sends its timeout signal, and
+        /// reaps it without letting the supervisor see the exit. The child is
+        /// detached from `RunningTask` first, so the signalling tick cannot
+        /// finalize the task itself.
+        fn timed_out_unfinalized_task(control: &Path, id: &str, clock: &FakeClock) -> RunningTask {
+            let spec = task_spec(
+                "svc-1",
+                "sleep",
+                vec!["30".to_string()],
+                vec![],
+                100,
+                &control.join("callback").display().to_string(),
+            );
+            let mut running = spawn_running_task(control, id, spec, clock);
+            let mut child = running.child.take().expect("owned task child");
+            clock.advance(100);
+            let tick = tick_one_task(control, id, &mut running, clock).expect("timeout tick");
+            assert!(matches!(tick, TaskTick::StillRunning));
+            assert!(running.term_sent_at_ms.is_some(), "the task was signalled");
+            child.wait().expect("signalled task exits");
+            assert_durable_task_state(control, id, TaskState::Running);
+            running
+        }
+
+        /// A supervisor lost between signalling a timeout and finalizing the
+        /// task leaves only the durable record to say why the task died.
+        #[test]
+        fn timeout_survives_supervisor_loss_before_finalization() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("timeout-supervisor-loss");
+            let clock = FakeClock::new();
+            let running = timed_out_unfinalized_task(&dir.path, "task-timeout-loss", &clock);
+
+            let mut restarted = restart_supervisor(&dir.path, running, &clock);
+            tick_one_task(&dir.path, "task-timeout-loss", &mut restarted, &clock)
+                .expect("finalizing tick");
+
+            let durable =
+                assert_durable_task_state(&dir.path, "task-timeout-loss", TaskState::Timeout);
+            assert_eq!(durable.exit_code, None);
+            assert_terminal_task_event(&dir.path.join("callback"), "task-timeout-loss");
+        }
+
+        /// Cancellation still wins over a saved timeout after a restart.
+        #[test]
+        fn cancelled_task_stays_cancelled_after_timeout_and_supervisor_loss() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("timeout-cancel-supervisor-loss");
+            let clock = FakeClock::new();
+            let running = timed_out_unfinalized_task(&dir.path, "task-cancel-loss", &clock);
+            request_task_cancel_sentinel(&dir.path, "task-cancel-loss").expect("request cancel");
+
+            let mut restarted = restart_supervisor(&dir.path, running, &clock);
+            tick_one_task(&dir.path, "task-cancel-loss", &mut restarted, &clock)
+                .expect("finalizing tick");
+
+            assert_durable_task_state(&dir.path, "task-cancel-loss", TaskState::Cancelled);
+        }
+
+        /// A task that died before any timeout signal is `failed`, even when
+        /// its limit passed while no supervisor was running.
+        #[test]
+        fn task_dead_before_timeout_signal_fails_after_supervisor_loss() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("crash-supervisor-loss");
+            let clock = FakeClock::new();
+            let spec = task_spec(
+                "svc-1",
+                "sleep",
+                vec!["30".to_string()],
+                vec![],
+                100,
+                &dir.path.join("callback").display().to_string(),
+            );
+            let mut running = spawn_running_task(&dir.path, "task-crash-loss", spec, &clock);
+            let mut child = running.child.take().expect("owned task child");
+            child.kill().expect("kill task");
+            child.wait().expect("killed task exits");
+            clock.advance(200);
+
+            let mut restarted = restart_supervisor(&dir.path, running, &clock);
+            tick_one_task(&dir.path, "task-crash-loss", &mut restarted, &clock)
+                .expect("finalizing tick");
+
+            assert_durable_task_state(&dir.path, "task-crash-loss", TaskState::Failed);
+        }
+
+        /// A task that ignores TERM and outlives the supervisor is killed when
+        /// the original grace period ends, not a fresh one.
+        #[test]
+        fn restarted_supervisor_continues_timeout_kill_grace() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("timeout-grace-supervisor-loss");
+            let clock = FakeClock::new();
+            let ready = dir.path.join("grace.ready");
+            let spec = task_spec(
+                "svc-1",
+                &task_timeout_helper_path().display().to_string(),
+                vec![
+                    "--mode".to_string(),
+                    "ignore-term".to_string(),
+                    "--ready-file".to_string(),
+                    ready.display().to_string(),
+                ],
+                vec![],
+                100,
+                &dir.path.join("callback").display().to_string(),
+            );
+            let mut running = spawn_running_task(&dir.path, "task-grace-loss", spec, &clock);
+            wait_for_task_helper(&mut running, &ready);
+            let mut child = running.child.take().expect("owned task child");
+            clock.advance(100);
+            tick_one_task(&dir.path, "task-grace-loss", &mut running, &clock)
+                .expect("timeout tick");
+
+            clock.advance(KILL_GRACE_MS - 1);
+            let mut restarted = restart_supervisor(&dir.path, running, &clock);
+            tick_one_task(&dir.path, "task-grace-loss", &mut restarted, &clock)
+                .expect("tick inside the grace period");
+            assert!(!restarted.kill_sent, "the grace period has not ended");
+            assert!(child.try_wait().expect("poll task").is_none());
+
+            clock.advance(1);
+            tick_one_task(&dir.path, "task-grace-loss", &mut restarted, &clock)
+                .expect("tick at the end of the grace period");
+            assert!(restarted.kill_sent, "the original grace period has ended");
+            child.wait().expect("killed task exits");
+
+            clock.advance(REHYDRATED_LIVENESS_CACHE_MS);
+            tick_one_task(&dir.path, "task-grace-loss", &mut restarted, &clock)
+                .expect("finalizing tick");
+            let durable =
+                assert_durable_task_state(&dir.path, "task-grace-loss", TaskState::Timeout);
+            assert_eq!(durable.exit_code, None);
+        }
+
         // -- Session-scoped task reaping ----------------------------------
 
         /// `reap_session_tasks` reaps only the records owned by the given
@@ -6762,6 +6935,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             let other = TaskRecord {
@@ -6780,6 +6954,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &owned).expect("write owned");
@@ -6845,6 +7020,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &task_record).expect("write task");
@@ -6947,6 +7123,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             }
         }
@@ -7363,6 +7540,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
 
@@ -7468,6 +7646,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
 
@@ -7612,6 +7791,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &record).expect("write stubborn task");
@@ -7807,6 +7987,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &record).expect("write task record");
@@ -7913,6 +8094,7 @@ mod imp {
                     stdout_path: stdout_path.display().to_string(),
                     stderr_path: stderr_path.display().to_string(),
                     delivered_milestones: 0,
+                    timeout_at_ms: None,
                     terminal_delivered_at_ms: None,
                 };
                 write_task_record(&dir.path, &task_record).expect("write unresolved task");
@@ -8001,6 +8183,7 @@ mod imp {
                 stdout_path: stdout_path.display().to_string(),
                 stderr_path: stderr_path.display().to_string(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_session_record(&dir.path, &session_record).expect("write session");
@@ -8132,6 +8315,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(dir, &record).expect("write legacy task");
@@ -8533,6 +8717,7 @@ mod imp {
                 stdout_path: String::new(),
                 stderr_path: String::new(),
                 delivered_milestones: 0,
+                timeout_at_ms: None,
                 terminal_delivered_at_ms: None,
             };
             write_task_record(&dir.path, &record).expect("write");

@@ -530,6 +530,7 @@ pub(super) fn handle_task_start_request<P: ServicePlatform>(
         stdout_path: stdout_path.display().to_string(),
         stderr_path: stderr_path.display().to_string(),
         delivered_milestones: 0,
+        timeout_at_ms: None,
         terminal_delivered_at_ms: None,
     };
     if let Err(err) = write_task_record(control, &record) {

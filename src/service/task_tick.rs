@@ -209,13 +209,14 @@ impl<P: ServicePlatform> RunningTask<P> {
         task_handle: Option<P::TaskHandle>,
         started_ms: u64,
     ) -> Self {
+        let term_sent_at_ms = record.timeout_at_ms;
         Self {
             record,
             child,
             task_handle,
             liveness_cache: P::TaskLivenessCache::default(),
             started_ms,
-            term_sent_at_ms: None,
+            term_sent_at_ms,
             kill_sent: false,
             terminal_delivery_attempts: 0,
             next_terminal_retry_ms: None,
@@ -393,6 +394,16 @@ pub(super) fn tick_one_task<P: ServicePlatform>(
         match liveness {
             Liveness::Unresolved => return Ok(TaskTick::StillRunning),
             Liveness::Live => {
+                // Saved before the signal: a supervisor lost after signalling
+                // would otherwise leave a dead task that reads as `failed`.
+                running.record.timeout_at_ms = Some(clock.now_ms());
+                match persist_task_record_if_present::<P>(control, &running.record) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(TaskTick::Finished),
+                    Err(err) => eprintln!(
+                        "warning: baton service could not save the timeout of task {id}; signalling it anyway: {err}"
+                    ),
+                }
                 let _ = P::terminate_owned_task(
                     running.task_handle.as_ref(),
                     &running.record,
