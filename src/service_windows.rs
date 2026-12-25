@@ -3085,7 +3085,9 @@ mod tests {
         let (inbox, lock) = hold_inbox(&control);
         let retention = Duration::from_secs(3_600);
         let pid = std::process::id();
+        // The PID belongs to another process and the recorded job is gone.
         let other = Some(OTHER_PROCESS_KEY.to_string());
+        let job = fresh_job_name("gone");
         let (own, _) = recorded_start_identity(pid);
         for (id, started_at, age, liveness) in [
             ("svc-old", other.clone(), retention * 2, Liveness::Dead),
@@ -3093,7 +3095,7 @@ mod tests {
             ("svc-live", own, retention * 2, Liveness::Live),
             ("svc-unknown", None, retention * 2, Liveness::Unresolved),
         ] {
-            let mut record = session_record(pid, started_at, None);
+            let mut record = session_record(pid, started_at, Some(job.clone()));
             record.id = id.to_string();
             record.spec.inbox = inbox.display().to_string();
             assert_eq!(is_session_alive(&record), liveness, "{id}");
