@@ -171,6 +171,11 @@ impl<'a> RingMember<'a> {
 /// speakers on the one counter). A reply carrying no nested usage contributes
 /// zero, so with usage absent the run still terminates on the turn-cap.
 ///
+/// `record` receives each envelope as it joins the trail: the seed before any
+/// participant is asked, then every reply (the terminal one included) before the
+/// next turn starts. Its first error ends the run and is returned, so a caller
+/// that can no longer record starts no further turn.
+///
 /// A ring of fewer than two members has no peer to converse with. Rosters are
 /// validated upstream (the routing registry rejects an unknown name); this guards
 /// the driver against a degenerate ring by ending immediately with
@@ -180,14 +185,16 @@ pub fn converse_ring(
     ring: &[RingMember],
     seed: MessageEnvelope,
     governance: &Governance,
-) -> Transcript {
+    record: &mut dyn FnMut(&MessageEnvelope) -> Result<()>,
+) -> Result<Transcript> {
+    record(&seed)?;
     let mut trail = vec![seed.clone()];
 
     if ring.len() < 2 {
-        return Transcript {
+        return Ok(Transcript {
             trail,
             reason: TerminalReason::Error,
-        };
+        });
     }
 
     let mut request = seed;
@@ -204,6 +211,7 @@ pub fn converse_ring(
 
         let reply = ring[next_idx].participant.respond(&request);
         turns += 1;
+        record(&reply)?;
         trail.push(reply.clone());
 
         match reply.kind {
@@ -223,7 +231,7 @@ pub fn converse_ring(
         request = next_ring_request(&reply, &ring[next_idx].name);
     };
 
-    Transcript { trail, reason }
+    Ok(Transcript { trail, reason })
 }
 
 /// Alternates `a` and `b` from `seed` until the first terminal condition trips —
@@ -239,12 +247,13 @@ pub fn converse(
     b: &dyn Participant,
     seed: MessageEnvelope,
     governance: &Governance,
-) -> Transcript {
+    record: &mut dyn FnMut(&MessageEnvelope) -> Result<()>,
+) -> Result<Transcript> {
     let ring = [
         RingMember::new(seed.from.clone(), a),
         RingMember::new(seed.to.clone(), b),
     ];
-    converse_ring(&ring, seed, governance)
+    converse_ring(&ring, seed, governance, record)
 }
 
 /// Sums a reply's nested provider usage (input + output tokens), treating an
@@ -296,6 +305,7 @@ fn non_empty(value: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::participant::testing::{DoneParticipant, LoopingParticipant, ScriptedParticipant};
+    use std::cell::RefCell;
     use std::collections::HashMap;
 
     fn lookup_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -325,6 +335,82 @@ mod tests {
         }
     }
 
+    /// A `record` for runs whose recording is not under test.
+    fn unrecorded(_: &MessageEnvelope) -> Result<()> {
+        Ok(())
+    }
+
+    /// Notes each request in a log shared with `record`, so a test can assert
+    /// how recording and asking interleave.
+    struct LoggingParticipant<'a> {
+        inner: LoopingParticipant,
+        log: &'a RefCell<Vec<String>>,
+    }
+
+    impl Participant for LoggingParticipant<'_> {
+        fn respond(&self, request: &MessageEnvelope) -> MessageEnvelope {
+            self.log.borrow_mut().push(format!("ask {}", request.to));
+            self.inner.respond(request)
+        }
+    }
+
+    /// Runs a two-turn conversation whose `record` fails on call `fail_at`
+    /// (0 is the seed), returning the outcome and the interleaved log.
+    fn run_logged(fail_at: Option<usize>) -> (Result<Transcript>, Vec<String>) {
+        let log = RefCell::new(Vec::new());
+        let participant = |reply: &str| LoggingParticipant {
+            inner: LoopingParticipant::new(reply),
+            log: &log,
+        };
+        let (a, b) = (participant("a-says"), participant("b-says"));
+        let mut calls = 0;
+        let result = converse(&a, &b, seed(), &gov(2, None), &mut |envelope| {
+            if fail_at == Some(calls) {
+                return Err(BatonError::Io("disk full".to_string()));
+            }
+            calls += 1;
+            log.borrow_mut().push(format!("record {}", envelope.body));
+            Ok(())
+        });
+        (result, log.into_inner())
+    }
+
+    /// Every envelope is recorded before the next participant is asked.
+    #[test]
+    fn records_each_envelope_before_the_next_turn() {
+        let (result, log) = run_logged(None);
+
+        assert_eq!(result.expect("runs").trail.len(), 3);
+        assert_eq!(
+            log,
+            [
+                "record hello",
+                "ask agent-b",
+                "record b-says",
+                "ask agent-a",
+                "record a-says",
+            ]
+        );
+    }
+
+    /// A seed that cannot be recorded reaches no participant.
+    #[test]
+    fn failed_seed_record_asks_nobody() {
+        let (result, log) = run_logged(Some(0));
+
+        assert!(matches!(result, Err(BatonError::Io(msg)) if msg == "disk full"));
+        assert!(log.is_empty(), "{log:?}");
+    }
+
+    /// A reply that cannot be recorded ends the run before the next turn.
+    #[test]
+    fn failed_reply_record_starts_no_further_turn() {
+        let (result, log) = run_logged(Some(1));
+
+        assert!(matches!(result, Err(BatonError::Io(msg)) if msg == "disk full"));
+        assert_eq!(log, ["record hello", "ask agent-b"]);
+    }
+
     /// The turn-cap is a hard guarantee: two participants that never stop on
     /// their own are cut off at exactly `max_turns` replies.
     #[test]
@@ -332,7 +418,7 @@ mod tests {
         let a = LoopingParticipant::new("a-says");
         let b = LoopingParticipant::new("b-says");
 
-        let transcript = converse(&a, &b, seed(), &gov(5, None));
+        let transcript = converse(&a, &b, seed(), &gov(5, None), &mut unrecorded).expect("runs");
 
         assert_eq!(transcript.reason, TerminalReason::TurnCap);
         // Seed + exactly 5 replies.
@@ -346,7 +432,7 @@ mod tests {
         let a = LoopingParticipant::new("a-says");
         let b = LoopingParticipant::new("b-says");
 
-        let transcript = converse(&a, &b, seed(), &gov(3, None));
+        let transcript = converse(&a, &b, seed(), &gov(3, None), &mut unrecorded).expect("runs");
 
         // trail[0] is the seed: A asks B.
         assert_eq!(transcript.trail[0].from, "agent-a");
@@ -381,7 +467,8 @@ mod tests {
             RingMember::new("agent-c", &c),
         ];
 
-        let transcript = converse_ring(&ring, seed(), &gov(6, None));
+        let transcript =
+            converse_ring(&ring, seed(), &gov(6, None), &mut unrecorded).expect("runs");
 
         assert_eq!(transcript.reason, TerminalReason::TurnCap);
         // Seed + exactly 6 replies.
@@ -419,7 +506,8 @@ mod tests {
             RingMember::new("agent-c", &c),
         ];
 
-        let transcript = converse_ring(&ring, seed(), &gov(8, None));
+        let transcript =
+            converse_ring(&ring, seed(), &gov(8, None), &mut unrecorded).expect("runs");
 
         assert_eq!(transcript.reason, TerminalReason::Done);
         // Seed, B's reply, C's done.
@@ -435,7 +523,8 @@ mod tests {
         let a = LoopingParticipant::new("a-says");
         let ring = [RingMember::new("agent-a", &a)];
 
-        let transcript = converse_ring(&ring, seed(), &gov(8, None));
+        let transcript =
+            converse_ring(&ring, seed(), &gov(8, None), &mut unrecorded).expect("runs");
 
         assert_eq!(transcript.reason, TerminalReason::Error);
         assert_eq!(transcript.trail.len(), 1); // seed only
@@ -450,7 +539,7 @@ mod tests {
         let a = DoneParticipant;
         let b = LoopingParticipant::new("b-says");
 
-        let transcript = converse(&a, &b, seed(), &gov(8, None));
+        let transcript = converse(&a, &b, seed(), &gov(8, None), &mut unrecorded).expect("runs");
 
         assert_eq!(transcript.reason, TerminalReason::Done);
         // Seed, B's reply, A's done.
@@ -468,7 +557,7 @@ mod tests {
         let a = LoopingParticipant::new("a-says");
         let b = ScriptedParticipant::new(["b-first"]);
 
-        let transcript = converse(&a, &b, seed(), &gov(8, None));
+        let transcript = converse(&a, &b, seed(), &gov(8, None), &mut unrecorded).expect("runs");
 
         assert_eq!(transcript.reason, TerminalReason::Error);
         assert_eq!(transcript.trail.last().unwrap().kind, MessageKind::Error);
@@ -483,7 +572,8 @@ mod tests {
         let a = LoopingParticipant::with_usage("a-says", 10, 10);
         let b = LoopingParticipant::with_usage("b-says", 10, 10);
 
-        let transcript = converse(&a, &b, seed(), &gov(100, Some(25)));
+        let transcript =
+            converse(&a, &b, seed(), &gov(100, Some(25)), &mut unrecorded).expect("runs");
 
         assert_eq!(transcript.reason, TerminalReason::TokenBudget);
         // Seed + 2 replies (20 then 40 cumulative).
@@ -499,7 +589,7 @@ mod tests {
         let a = LoopingParticipant::new("a-says");
         let b = LoopingParticipant::new("b-says");
 
-        let transcript = converse(&a, &b, seed(), &gov(4, Some(1)));
+        let transcript = converse(&a, &b, seed(), &gov(4, Some(1)), &mut unrecorded).expect("runs");
 
         assert_eq!(transcript.reason, TerminalReason::TurnCap);
         assert_eq!(transcript.trail.len(), 5);

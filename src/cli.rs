@@ -233,7 +233,7 @@ enum Command {
     /// `baton serve` peer, delivering each request to `b_inbox` and awaiting the
     /// reply from `b_outbox` (bounded by `b_await_ms`). The full
     /// `baton.message/v1` trail is written as JSONL to `out_path` (stdout when
-    /// `None`).
+    /// `None`), turn by turn.
     Converse {
         a_system: Option<String>,
         b_system: Option<String>,
@@ -254,7 +254,7 @@ enum Command {
     /// each becomes a [`MailboxParticipant`] awaiting replies for `await_ms`. The
     /// seed is addressed from `roster[0]` to `roster[1]`, so `roster[1]` answers
     /// first (see [`converse::converse_ring`]). The full trail is written as JSONL
-    /// to `out_path` (stdout when `None`).
+    /// to `out_path` (stdout when `None`), turn by turn.
     ConverseRing {
         registry: String,
         roster: Vec<String>,
@@ -611,15 +611,19 @@ pub fn run() -> Result<()> {
                 build_local(b_system.as_deref(), b_model)?
             };
 
+            // Opened only once startup has succeeded, and before the first turn:
+            // opening truncates an existing file, and a bad path must cost no turn.
+            let mut output = open_output(out_path.as_deref())?;
             let transcript = converse::converse(
                 participant_a.as_ref(),
                 participant_b.as_ref(),
                 build_seed_envelope(&seed_body),
                 &governance,
-            );
+                &mut |envelope| write_trail_envelope(envelope, &mut output),
+            )?;
             warn_on_truncated_replies(&transcript);
             eprintln!("conversation ended: {:?}", transcript.reason);
-            write_transcript(&transcript, open_output(out_path.as_deref())?)
+            Ok(())
         }
         #[cfg(not(feature = "local"))]
         Command::Converse { .. } => Err(local_feature_required(
@@ -663,10 +667,16 @@ pub fn run() -> Result<()> {
 
             // Seed is addressed roster[0] -> roster[1]; guaranteed ≥2 by the parser.
             let seed_envelope = build_ring_seed_envelope(&seed_body, &roster[0], &roster[1]);
-            let transcript = converse::converse_ring(&ring, seed_envelope, &governance);
+            // Opened only once startup has succeeded, and before the first turn:
+            // opening truncates an existing file, and a bad path must cost no turn.
+            let mut output = open_output(out_path.as_deref())?;
+            let transcript =
+                converse::converse_ring(&ring, seed_envelope, &governance, &mut |envelope| {
+                    write_trail_envelope(envelope, &mut output)
+                })?;
             warn_on_truncated_replies(&transcript);
             eprintln!("conversation ended: {:?}", transcript.reason);
-            write_transcript(&transcript, open_output(out_path.as_deref())?)
+            Ok(())
         }
         Command::Serve {
             inbox,
@@ -2161,15 +2171,17 @@ fn build_ring_seed_envelope(body: &str, from: &str, to: &str) -> MessageEnvelope
     )
 }
 
-/// Writes the conversation trail as JSONL — one `baton.message/v1` envelope per
-/// line, in turn order (seed first, then each reply).
-fn write_transcript(transcript: &Transcript, mut output: impl Write) -> Result<()> {
-    for envelope in &transcript.trail {
-        let line = serde_json::to_string(envelope)
-            .map_err(|err| BatonError::Io(format!("could not serialize trail envelope: {err}")))?;
-        writeln!(output, "{line}").map_err(io_err)?;
-    }
-    Ok(())
+/// Appends one `baton.message/v1` envelope to the conversation trail as a JSONL
+/// line and flushes it, so a driver that dies later leaves every recorded turn
+/// readable.
+fn write_trail_envelope(envelope: &MessageEnvelope, output: &mut dyn Write) -> Result<()> {
+    let mut line = serde_json::to_string(envelope)
+        .map_err(|err| BatonError::Io(format!("could not serialize trail envelope: {err}")))?;
+    line.push('\n');
+    output
+        .write_all(line.as_bytes())
+        .and_then(|()| output.flush())
+        .map_err(|err| BatonError::Io(format!("failed to write the conversation trail: {err}")))
 }
 
 /// Warns the invoking conversation driver about truncated provider replies.

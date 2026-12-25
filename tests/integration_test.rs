@@ -1392,7 +1392,14 @@ fn converse_drives_two_independent_processes_to_turn_cap() {
         max_turns: 3,
         token_budget: None,
     };
-    let transcript = converse(&participant_a, &participant_b, seed, &governance);
+    let transcript = converse(
+        &participant_a,
+        &participant_b,
+        seed,
+        &governance,
+        &mut |_| Ok(()),
+    )
+    .expect("conversation runs");
 
     assert_eq!(transcript.reason, TerminalReason::TurnCap);
     // Seed + exactly 3 replies.
@@ -3286,6 +3293,64 @@ fn converse_b_mailbox_times_out_when_no_peer_answers() {
     );
 }
 
+/// A `baton converse` run whose side B is the unserved mailbox under `root`, so
+/// the first turn stays pending and side A never makes its provider call.
+#[cfg(feature = "local")]
+fn unserved_b_converse(root: &Path, out: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_baton"));
+    cmd.args(["converse", "--seed", "kick off", "--b-mailbox"]);
+    cmd.arg("--b-inbox").arg(root.join("inbox"));
+    cmd.arg("--b-outbox").arg(root.join("outbox"));
+    cmd.args(["--b-await-ms", "10000"]);
+    cmd.arg("--out").arg(out);
+    cmd.env("ANTHROPIC_API_KEY", "test-key");
+    cmd.env("BATON_MODEL", "claude-test-model");
+    cmd.env_remove("ANTHROPIC_AUTH_TOKEN");
+    cmd.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+    cmd.env_remove("BATON_MAX_TURNS");
+    cmd.env_remove("BATON_TOKEN_BUDGET");
+    cmd.env_remove("BATON_EVENT_LOG");
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd
+}
+
+#[cfg(feature = "local")]
+#[test]
+fn converse_uncreatable_out_path_asks_nobody() {
+    let root = TempMailbox::new("converse-bad-out");
+
+    let out = unserved_b_converse(&root.path, &root.path.join("missing-dir/trail.jsonl"))
+        .output()
+        .expect("run baton converse");
+
+    assert!(!out.status.success(), "a bad --out path must fail the run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to create --out file"), "{stderr}");
+    assert_mailbox_untouched(&root.path.join("inbox"));
+}
+
+#[cfg(all(unix, feature = "local"))]
+#[test]
+fn converse_killed_mid_turn_keeps_the_trail_so_far() {
+    let root = TempMailbox::new("converse-killed");
+    let trail_path = root.path.join("trail.jsonl");
+    let mut converse = KillOnDrop(
+        unserved_b_converse(&root.path, &trail_path)
+            .spawn()
+            .expect("spawn baton converse"),
+    );
+    wait_for_trail_lines(&trail_path, 1);
+    converse.0.kill().expect("kill driver");
+    converse.0.wait().expect("reap driver");
+
+    let trail = std::fs::read_to_string(&trail_path).expect("read trail");
+    assert_eq!(
+        trail_turns(&trail),
+        [["request", "agent-a", "agent-b", "kick off"]]
+    );
+}
+
 /// The operator quickstart (`scripts/quickstart.sh`) runs the full A2A loop
 /// with external-agent stubs over `--agent-cmd` — no network, no credential,
 /// no provider at all — and exits 0 having written both trails. This keeps
@@ -4104,6 +4169,218 @@ fn stop_ring_serve(member_root: &Path) {
         .status();
 }
 
+/// Writes a registry giving each of `names` the mailbox pair `<root>/<name>/`
+/// `{inbox,outbox}`, returning its path.
+fn write_ring_registry(root: &Path, names: &[&str]) -> PathBuf {
+    let participants: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            let home = root.join(name);
+            let pair = serde_json::json!({
+                "inbox": home.join("inbox").to_string_lossy(),
+                "outbox": home.join("outbox").to_string_lossy(),
+            });
+            (name.to_string(), pair)
+        })
+        .collect();
+    let path = root.join("registry.json");
+    let registry = serde_json::json!({ "participants": participants });
+    std::fs::write(&path, registry.to_string()).expect("write registry");
+    path
+}
+
+/// A `baton converse-ring` run over `roster`, capped at `max_turns`, with both
+/// output streams piped.
+fn ring_command(registry: &Path, roster: &str, max_turns: usize) -> Command {
+    let mut ring = Command::new(env!("CARGO_BIN_EXE_baton"));
+    ring.arg("converse-ring").arg("--registry").arg(registry);
+    ring.args(["--roster", roster, "--seed", "kick off"]);
+    ring.args(["--await-ms", "10000"]);
+    ring.env("BATON_MAX_TURNS", max_turns.to_string());
+    ring.env_remove("BATON_TOKEN_BUDGET");
+    ring.env_remove("BATON_EVENT_LOG");
+    ring.stdout(Stdio::piped());
+    ring.stderr(Stdio::piped());
+    ring
+}
+
+/// The run-independent part of each trail line: ids and timestamps differ
+/// between runs. Panics on a line that is not complete JSON.
+fn trail_turns(trail: &str) -> Vec<[String; 4]> {
+    trail
+        .lines()
+        .map(|line| {
+            let envelope: serde_json::Value = serde_json::from_str(line).expect("line is JSON");
+            ["kind", "from", "to", "body"].map(|key| envelope[key].as_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+/// Asserts no message ever reached the mailbox at `inbox`. A missing stage
+/// directory counts as empty; delivery is what creates it.
+fn assert_mailbox_untouched(inbox: &Path) {
+    for stage in ["pending", "claimed", "done"] {
+        let entries = std::fs::read_dir(inbox.join(stage)).map_or(0, |dir| dir.count());
+        assert_eq!(entries, 0, "{stage}/ of {} must be empty", inbox.display());
+    }
+}
+
+/// Kills its child when dropped, so a failed assertion leaves no process behind.
+#[cfg(unix)]
+struct KillOnDrop(Child);
+
+#[cfg(unix)]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Waits until the trail at `path` holds `count` complete lines.
+#[cfg(unix)]
+fn wait_for_trail_lines(path: &Path, count: usize) {
+    let deadline = integration_test_deadline();
+    loop {
+        let trail = std::fs::read_to_string(path).unwrap_or_default();
+        if trail.matches('\n').count() >= count {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "trail never reached {count} lines: {trail:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn converse_ring_uncreatable_out_path_reaches_no_peer() {
+    let root = TempMailbox::new("ring-bad-out");
+    let names = ["alice", "bob", "carol"];
+    let registry = write_ring_registry(&root.path, &names);
+
+    let out = ring_command(&registry, "alice,bob,carol", 3)
+        .arg("--out")
+        .arg(root.path.join("missing-dir/trail.jsonl"))
+        .output()
+        .expect("run baton converse-ring");
+
+    assert!(!out.status.success(), "a bad --out path must fail the run");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to create --out file"), "{stderr}");
+    for name in names {
+        assert_mailbox_untouched(&root.path.join(name).join("inbox"));
+    }
+}
+
+#[test]
+fn converse_ring_startup_errors_leave_existing_out_file_unchanged() {
+    let root = TempMailbox::new("ring-keep-out");
+    let registry = write_ring_registry(&root.path, &["alice", "bob"]);
+    let trail_path = root.path.join("trail.jsonl");
+    std::fs::write(&trail_path, "earlier trail\n").expect("write earlier trail");
+
+    for (registry, roster) in [
+        (registry, "alice,ghost"),
+        (root.path.join("no-such-registry.json"), "alice,bob"),
+    ] {
+        let out = ring_command(&registry, roster, 2)
+            .arg("--out")
+            .arg(&trail_path)
+            .output()
+            .expect("run baton converse-ring");
+        assert!(!out.status.success(), "{roster} must fail at startup");
+        assert_eq!(
+            std::fs::read_to_string(&trail_path).expect("read earlier trail"),
+            "earlier trail\n"
+        );
+    }
+}
+
+/// Only bob is served, so the second turn stays pending on carol: the seed and
+/// bob's reply are already on disk and survive killing the driver there.
+#[cfg(unix)]
+#[test]
+fn converse_ring_killed_mid_turn_keeps_finished_turns() {
+    let root = TempMailbox::new("ring-killed");
+    let registry = write_ring_registry(&root.path, &["alice", "bob", "carol"]);
+    let bob = root.path.join("bob");
+    std::fs::create_dir_all(&bob).expect("create bob dir");
+    let stub = bob.join("agent-stub");
+    write_reply_stub(&stub, "ack from bob");
+    let _bob_serve = KillOnDrop(spawn_ring_serve(&bob, &stub));
+
+    let trail_path = root.path.join("trail.jsonl");
+    let mut ring = KillOnDrop(
+        ring_command(&registry, "alice,bob,carol", 3)
+            .arg("--out")
+            .arg(&trail_path)
+            .spawn()
+            .expect("spawn baton converse-ring"),
+    );
+    wait_for_trail_lines(&trail_path, 2);
+    assert!(
+        ring.0.try_wait().expect("poll driver").is_none(),
+        "the driver is still waiting on carol"
+    );
+    ring.0.kill().expect("kill driver");
+    ring.0.wait().expect("reap driver");
+
+    let trail = std::fs::read_to_string(&trail_path).expect("read trail");
+    let expected = [
+        ["request", "alice", "bob", "kick off"],
+        ["response", "bob", "alice", "ack from bob"],
+    ];
+    assert_eq!(trail_turns(&trail), expected);
+}
+
+/// Stdout closes after the seed and before bob can answer, so recording bob's
+/// reply fails: the run ends there and carol is never asked.
+#[cfg(unix)]
+#[test]
+fn converse_ring_failed_write_stops_before_the_next_peer() {
+    let root = TempMailbox::new("ring-write-fail");
+    let registry = write_ring_registry(&root.path, &["alice", "bob", "carol"]);
+    let bob = root.path.join("bob");
+    std::fs::create_dir_all(&bob).expect("create bob dir");
+    let stub = bob.join("agent-stub");
+    write_reply_stub(&stub, "ack from bob");
+
+    let stderr_path = root.path.join("ring.stderr");
+    let mut ring = KillOnDrop(
+        ring_command(&registry, "alice,bob,carol", 3)
+            .stderr(File::create(&stderr_path).expect("create stderr capture"))
+            .spawn()
+            .expect("spawn baton converse-ring"),
+    );
+    let mut stdout = BufReader::new(ring.0.stdout.take().expect("piped stdout"));
+    let mut seed = String::new();
+    stdout.read_line(&mut seed).expect("read seed line");
+    assert_eq!(
+        trail_turns(&seed),
+        [["request", "alice", "bob", "kick off"]]
+    );
+    drop(stdout);
+
+    let _bob_serve = KillOnDrop(spawn_ring_serve(&bob, &stub));
+    let status = wait_child_bounded(
+        &mut ring.0,
+        "ring-write-fail",
+        Duration::from_secs(10),
+        None,
+    );
+
+    let stderr = std::fs::read_to_string(&stderr_path).expect("read stderr capture");
+    assert!(!status.success(), "a failed write must fail the run");
+    assert!(
+        stderr.contains("failed to write the conversation trail"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("conversation ended"), "{stderr}");
+    assert_mailbox_untouched(&root.path.join("carol/inbox"));
+}
+
 #[cfg(unix)]
 #[test]
 fn converse_ring_drives_three_live_serve_peers() {
@@ -4122,57 +4399,24 @@ fn converse_ring_drives_three_live_serve_peers() {
     write_reply_stub(&bob_stub, "ack from bob");
     write_reply_stub(&carol_stub, "ack from carol");
 
-    // A registry mapping each roster name to its own mailbox pair (a pair, not a
-    // single path). Absolute paths so the driver resolves them regardless of cwd.
-    let registry_json = serde_json::json!({
-        "participants": {
-            "alice": {
-                "inbox": alice.join("inbox").to_string_lossy(),
-                "outbox": alice.join("outbox").to_string_lossy(),
-            },
-            "bob": {
-                "inbox": bob.join("inbox").to_string_lossy(),
-                "outbox": bob.join("outbox").to_string_lossy(),
-            },
-            "carol": {
-                "inbox": carol.join("inbox").to_string_lossy(),
-                "outbox": carol.join("outbox").to_string_lossy(),
-            },
-        },
-    });
-    let registry_path = root.path.join("registry.json");
-    std::fs::write(
-        &registry_path,
-        serde_json::to_string(&registry_json).expect("serialize registry"),
-    )
-    .expect("write registry");
+    let registry_path = write_ring_registry(&root.path, &["alice", "bob", "carol"]);
 
     // Three independent peers; each is a full `baton serve` daemon.
     let mut alice_child = spawn_ring_serve(&alice, &alice_stub);
     let mut bob_child = spawn_ring_serve(&bob, &bob_stub);
     let mut carol_child = spawn_ring_serve(&carol, &carol_stub);
 
-    let mut ring = Command::new(env!("CARGO_BIN_EXE_baton"));
-    ring.args([
-        "converse-ring",
-        "--registry",
-        registry_path.to_str().unwrap(),
-        "--roster",
-        "alice,bob,carol",
-        "--seed",
-        "kick off",
-        "--await-ms",
-        "10000",
-    ]);
     // The driver itself runs no provider call, but `Governance::from_lookup`
     // reads the turn-cap; three turns visit bob, carol, then alice (the wrap).
-    ring.env("BATON_MAX_TURNS", "3");
-    ring.env_remove("BATON_TOKEN_BUDGET");
-    ring.env_remove("BATON_EVENT_LOG");
-    ring.stdout(Stdio::piped());
-    ring.stderr(Stdio::piped());
-
-    let out = ring.output().expect("run baton converse-ring");
+    let out = ring_command(&registry_path, "alice,bob,carol", 3)
+        .output()
+        .expect("run baton converse-ring");
+    let trail_path = root.path.join("trail.jsonl");
+    let out_file_run = ring_command(&registry_path, "alice,bob,carol", 3)
+        .arg("--out")
+        .arg(&trail_path)
+        .output()
+        .expect("run baton converse-ring --out");
 
     // Tear all three peers down regardless of the assertions below.
     stop_ring_serve(&alice);
@@ -4221,6 +4465,16 @@ fn converse_ring_drives_three_live_serve_peers() {
         vec!["bob".to_string(), "carol".to_string(), "alice".to_string()],
         "round-robin visits the ring in order, wrapping past roster[0]"
     );
+
+    // `--out` receives the same envelopes in the same order, and stdout nothing.
+    assert!(
+        out_file_run.status.success(),
+        "converse-ring --out should exit 0; stderr: {}",
+        String::from_utf8_lossy(&out_file_run.stderr)
+    );
+    assert!(out_file_run.stdout.is_empty());
+    let trail = std::fs::read_to_string(&trail_path).expect("read --out trail");
+    assert_eq!(trail_turns(&trail), trail_turns(&stdout));
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
