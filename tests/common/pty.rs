@@ -106,7 +106,7 @@ impl PtySession {
         }
     }
 
-    pub fn wait_for_exit(mut self) -> ExitStatus {
+    pub fn wait_for_exit(&mut self) -> ExitStatus {
         let deadline = Instant::now() + DEADLINE;
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait().expect("poll pty child") {
