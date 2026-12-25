@@ -4632,10 +4632,16 @@ mod imp {
             let _guard = serialize_forks_and_locks();
             let dir = TempDir::new("task-zombie-pid-reuse");
             let callback_inbox = dir.path.join("callback");
+            // The leader exits only once its start identity has been read.
+            let identified = dir.path.join("identified");
             let spec = task_spec(
                 "svc-1",
                 "sh",
-                vec!["-c".to_string(), "sleep 30 & exit 0".to_string()],
+                vec![
+                    "-c".to_string(),
+                    "sleep 30 & while [ ! -e \"$0\" ]; do sleep 0.01; done".to_string(),
+                    identified.display().to_string(),
+                ],
                 vec![],
                 10_000,
                 &callback_inbox.display().to_string(),
@@ -4649,6 +4655,7 @@ mod imp {
             let pid = child.id();
             let (started_at, start_epoch_secs) = recorded_start_identity(pid);
             assert!(started_at.is_some(), "fixture has a start identity");
+            fs::write(&identified, b"").expect("release the task leader");
             let record = TaskRecord {
                 id: "task-zombie-pid-reuse".to_string(),
                 request_id: None,

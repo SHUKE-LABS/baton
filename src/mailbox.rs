@@ -571,6 +571,24 @@ pub fn serve_live(root: impl AsRef<Path>) -> Result<bool> {
     daemon_live(root.as_ref())
 }
 
+/// Whether a live `baton serve` keeps the single-instance lock at `root` for
+/// the whole retry window a starting `serve` allows, i.e. whether a `serve`
+/// started now would refuse itself as a duplicate.
+///
+/// Unlike the one-shot [`serve_live`], another probe's instant hold does not
+/// read as a live daemon.
+pub(crate) fn serve_holds(root: impl AsRef<Path>) -> Result<bool> {
+    let root = root.as_ref();
+    match open_existing_lock_file(root) {
+        Ok(lock) => Ok(!lock_single_instance(&lock, root)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(BatonError::Io(format!(
+            "could not open mailbox lock {}: {err}",
+            root.join(LOCK_FILE).display()
+        ))),
+    }
+}
+
 /// Reports the mailbox at `root`'s liveness **without taking a lasting hold** on
 /// the single-instance lock, so it can probe a mailbox a live `baton serve` owns.
 ///
@@ -1971,5 +1989,31 @@ mod tests {
             err.to_string().contains("another baton serve"),
             "refusal names the live daemon: {err}"
         );
+    }
+
+    /// Only a lock held through the whole retry window reads as held: an
+    /// absent root, a free lock, and a probe's short hold do not.
+    #[test]
+    fn serve_holds_reports_only_a_lasting_hold() {
+        let _guard = serialize_forks_and_locks();
+        let dir = TempDir::new("serve-holds");
+        let absent = dir.path.join("absent");
+        assert!(!serve_holds(&absent).expect("probe an absent root"));
+        assert!(!absent.exists(), "the probe creates nothing");
+
+        let held = Mailbox::open(&dir.path).expect("open mailbox");
+        assert!(serve_holds(&dir.path).expect("probe a held lock"));
+        drop(held);
+        assert!(!serve_holds(&dir.path).expect("probe a free lock"));
+
+        let short = open_lock_file(&dir.path).expect("open lock file");
+        short.try_lock().expect("take the lock as a probe does");
+        assert!(serve_live(&dir.path).expect("one-shot probe"));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(LOCK_RETRY_PAUSE);
+            drop(short);
+        });
+        assert!(!serve_holds(&dir.path).expect("probe a short hold"));
+        release.join().expect("release thread");
     }
 }

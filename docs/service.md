@@ -206,9 +206,19 @@ baton service teardown [--control <dir>] [--force]
   `baton serve` lifecycle flags such as `--once` and `--stop` are not accepted;
   service-managed lifecycle is handled by `service run`, `service stop`, and
   `service teardown`.
-  It submits the spec and returns a session id as soon as `run` has spawned the
-  child and persisted its record — it never waits on a served turn.
-  Fails fast, with a clear error, if no `service run`
+  It submits the spec, and `run` spawns the child, persists its record, and
+  then watches its startup for at most 2 seconds. `service start` returns a
+  session id as soon as the child holds its inbox lock, so `baton status`
+  already reports `"daemon":"live"`. It also returns the id if the 2 seconds
+  pass while the child is still starting. It never waits on a served turn.
+  Two startup failures exit non-zero and leave no session record or logs:
+  - another live `baton serve` already holds the inbox: the error names the
+    inbox, and that `serve` is not affected;
+  - the child exits during the startup check, e.g. because its `--registry`
+    file is missing: the error holds the exit status and, on Unix, the last
+    line the child wrote to stderr.
+
+  `service start` fails fast, with a clear error, if no `service run`
   is currently live on `--control`, rather than hanging on a request no one
   will ever answer. Relative `--inbox`, `--outbox`, `--agent-cwd`, and
   `--registry` values are resolved against the submitting client's current
