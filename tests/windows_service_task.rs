@@ -541,6 +541,94 @@ fn windows_service_start_reports_startup_failures() {
     assert_eq!(entries(), entries_before);
 }
 
+/// Issue #477: stopping the record of a dead session leaves the live session
+/// that now serves the same inbox alone. Stopping that live one still works.
+#[test]
+fn windows_service_stop_of_a_dead_session_spares_the_live_one_on_its_inbox() {
+    let guard = start_service();
+    let control = guard.control.to_str().unwrap();
+    let inbox = guard.root.join("session-inbox");
+    let sessions = || {
+        let output = baton(&["service", "status", "--control", control]);
+        let status: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("service status is JSON");
+        status["sessions"].clone()
+    };
+    let start = || {
+        let id = start_session(&guard);
+        let pid = sessions()
+            .as_array()
+            .and_then(|sessions| sessions.iter().find(|session| session["id"] == id.as_str()))
+            .and_then(|session| session["pid"].as_u64())
+            .expect("status reports the session's PID") as u32;
+        (id, pid)
+    };
+    let stop = |id: &str, extra: &[&str]| {
+        let mut args = vec!["service", "stop", "--control", control, "--session", id];
+        args.extend(extra);
+        let stop = baton(&args);
+        assert!(
+            stop.status.success(),
+            "service stop failed: {}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+    };
+
+    for (round, extra) in [&[][..], &["--force"][..]].into_iter().enumerate() {
+        let (dead, dead_pid) = start();
+        let kill = Command::new("taskkill")
+            .args(["/F", "/PID", &dead_pid.to_string()])
+            .output()
+            .expect("run taskkill");
+        assert!(
+            kill.status.success(),
+            "taskkill failed: {}",
+            String::from_utf8_lossy(&kill.stderr)
+        );
+        wait_for_process_gone(dead_pid);
+
+        let (live, live_pid) = start();
+        stop(&dead, extra);
+        assert!(
+            !inbox.join("serve.stop").exists(),
+            "no stop request is left in the shared inbox"
+        );
+
+        let key = format!("svc-shared-inbox-win-{round}");
+        let request = baton::message::MessageEnvelope::new(
+            key.as_str(),
+            "conv-svc-shared-inbox-win",
+            "agent-a",
+            "agent-b",
+            baton::message::MessageKind::Request,
+            "are you still there",
+            1_700_000_000_000,
+        );
+        baton::mailbox::deliver_to(&inbox, &request).expect("deliver to the live session");
+        let answer = guard
+            .root
+            .join("session-outbox")
+            .join(format!("{key}.json"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !answer.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the live session still answers after the dead one is stopped"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let remaining = sessions();
+        assert_eq!(remaining.as_array().map(Vec::len), Some(1));
+        assert_eq!(remaining[0]["id"], live.as_str());
+        assert_eq!(remaining[0]["pid"], live_pid);
+        assert_eq!(remaining[0]["liveness"], "live");
+
+        stop(&live, extra);
+        wait_for_process_gone(live_pid);
+        assert_eq!(sessions(), serde_json::json!([]));
+    }
+}
+
 /// Polls `task status` until the task leaves `running`, returning its
 /// terminal state, exit code, and elapsed milliseconds. Giving up panics
 /// with every status change seen and [`ServiceGuard::describe_task`].

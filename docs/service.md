@@ -332,12 +332,15 @@ baton service teardown [--control <dir>] [--force]
   session whose serve has not recorded any outcome yet are distinct errors;
   both exit non-zero.
 - **`service stop --session <id>`** tries `serve`'s own cooperative stop
-  against the session's inbox first. Unix then escalates with bounded
-  `SIGTERM`/`SIGKILL` process-group signals; Windows escalates with
-  `TerminateJobObject`. Without `--force`, an unresolved session or owned task
+  against the session's inbox first, but only while the recorded `serve`
+  process is proved live. Another session may serve the same inbox by now, so
+  a dead record is removed without a request to that inbox. Unix then
+  escalates with bounded `SIGTERM`/`SIGKILL` process-group signals; Windows
+  escalates with `TerminateJobObject`. Without `--force`, an unresolved session or owned task
   remains durable and the command exits non-zero after printing its id, PID,
-  liveness, and recorded argv to stderr. `--force` removes such records
-  instead, but it is not an identity assertion: it signals a record only on a
+  liveness, and recorded argv to stderr. For an unresolved session, the error
+  also says that the holder of its inbox could not be determined. `--force`
+  removes such records instead, but it is not an identity assertion: it signals a record only on a
   positive target proof (see [Liveness resolution and safe
   cleanup](#liveness-resolution-and-safe-cleanup)). A record without one is
   removed unsignalled and reported with its id, PID, and `not signalled;
@@ -473,8 +476,11 @@ ladder above classifies it on every probe, and no path persists a start key
 sampled after spawn, because such a key would describe whatever process
 holds the PID at that moment rather than the one baton spawned.
 
-`service stop` and `service teardown` always try the identity-free cooperative
-mailbox stop first. They then signal only `live` records. On Windows, a live
+`service stop` and `service teardown` write the cooperative `serve.stop`
+request only when the recorded `serve` process is proved live, because the
+request reaches whichever `serve` holds the inbox. On Windows this check
+ignores surviving descendants in the Job Object. An unresolved session gets no
+request. Both commands then signal only `live` records. On Windows, a live
 record uses `TerminateJobObject` when its name resolves and otherwise falls
 back to the key-checked recorded PID with a descendants-may-survive warning.
 Dead records are
