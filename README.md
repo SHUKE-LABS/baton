@@ -303,6 +303,11 @@ error streak.
 A session without a role is listed by its inbox path, and its tail shows the
 newest messages in its mailbox.
 
+While an external agent runs a turn, the tail also shows its live transcript, if
+the agent writes that file's absolute path to the file named by
+`$BATON_TRANSCRIPT_FILE`. See
+[Live transcript](docs/external-agent.md#live-transcript-baton_transcript_file).
+
 The picker reads service records, mailbox state, role JSONL trails, saved agent
 diagnostics, and (on Unix) service stderr. It watches those paths with the
 platform's native filesystem watcher and also refreshes every 5 s, so a dead

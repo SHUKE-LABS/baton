@@ -111,11 +111,39 @@ of the same name:
 | `BATON_INBOX` | the serving mailbox root (`--inbox`) |
 | `BATON_OUTBOX` | `--outbox` |
 | `BATON_ROLE` | `--role` name — absent (and stripped from any inherited value) without `--role` |
+| `BATON_TRANSCRIPT_FILE` | the file in which the agent may [name its live transcript](#live-transcript-baton_transcript_file) — absent (and stripped from any inherited value) when Baton cannot prepare it |
 | `BATON_ORIGIN` | the envelope's opaque `origin` (`send --origin`) — absent (and stripped from any inherited value) when the envelope has none |
 
 A headless agent can use these to know who is talking to it, whether the turn
 is a `request`/`response`/`error`/`notify`, and correlate it with an earlier
 turn — without the wrapper re-encoding any of that into the body.
+
+## Live transcript: `BATON_TRANSCRIPT_FILE`
+
+The reply appears only when the turn ends. To let an operator see the work
+before that, an agent can write the path of its own transcript or log to the
+file that `BATON_TRANSCRIPT_FILE` names:
+
+```sh
+echo "$HOME/agent-logs/run-42.jsonl" >"$BATON_TRANSCRIPT_FILE"
+```
+
+[`baton pick`](service.md#lifecycle-contract) then shows the newest lines of that
+transcript while the turn runs. This is optional and does not change the reply
+on stdout.
+
+- The content is one absolute path in UTF-8; surrounding whitespace is ignored.
+- The agent can write it at any time in the turn, and write it again to name
+  another file.
+- The file does not exist when the agent starts. Baton removes it when the turn
+  ends, but never touches the transcript. In a batch there is one file for the
+  whole invocation.
+- A relative path, or a transcript that is missing, unreadable or not a regular
+  file, is ignored.
+- In a JSONL transcript, entries with a `message.content` text, or a list of
+  `text`, `tool_use` and `tool_result` blocks (as Claude Code writes them), show
+  as text, tool name and short result. If the part that is read has no such
+  entry, its raw lines are shown.
 
 ## Batching: `--agent-batch-max` / `--agent-input`
 

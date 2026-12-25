@@ -257,6 +257,10 @@ Stderr is capped at **1 MiB** per turn; output beyond the cap is discarded and a
 failure (disk full, permissions) does not turn a successful agent turn into an
 error.
 
+The inbox child `agent-transcript/` holds one small file per running turn, in
+which the agent can [name its live
+transcript](external-agent.md#live-transcript-baton_transcript_file).
+
 Stdout is capped at **8 MiB** per turn. When output exceeds the cap, the front
 of the output is discarded and the final 8 MiB are retained, with a
 `[truncated at 8 MiB: output prefix dropped; retained tail begins below]`

@@ -451,3 +451,74 @@ fn pasted_lines_are_one_message_that_only_enter_sends() {
     picker.send("q");
     assert!(picker.wait_for_exit().success(), "picker failed");
 }
+
+#[test]
+fn tail_follows_the_transcript_of_the_running_turn() {
+    let session = LiveSession::start("transcript", None);
+    let root = &session.root.path;
+    // Each message is the name of a turn: the agent logs to `<turn>.jsonl`, adds
+    // a line when `<turn>.more` appears, and replies when `<turn>.end` does.
+    let stub = r#"#!/bin/sh
+set -eu
+turn="$(dirname "$BATON_PICK_CAPTURE")/$(cat)"
+say() {
+    printf '{"message":{"role":"assistant","content":[{"type":"text","text":"%s %s"}]}}\n' "${turn##*/}" "$1" >>"$turn.jsonl"
+}
+say 'started'
+echo "$turn.jsonl" >"$BATON_TRANSCRIPT_FILE"
+while [ ! -e "$turn.more" ]; do sleep 0.05; done
+say 'still working'
+while [ ! -e "$turn.end" ]; do sleep 0.05; done
+printf 'reply of %s' "${turn##*/}"
+"#;
+    fs::write(root.join("participant-stub"), stub).expect("replace the stub");
+
+    let mut picker = session.pick();
+    picker.wait_for("live session", |screen| {
+        if screen_rows(screen)[3].starts_with("> [idle  ] ") {
+            Ok(())
+        } else {
+            Err("the session is not idle".to_string())
+        }
+    });
+    picker.send("\r");
+    for turn in ["one", "two"] {
+        // The rows below the request of this turn, without the service's stderr.
+        let request = format!("  > {turn}");
+        let wait = |picker: &mut PtySession, expected: &[&str]| {
+            picker.wait_for(&format!("{turn}: {expected:?}"), |screen| {
+                let rows = screen_rows(screen);
+                let shown = rows
+                    .iter()
+                    .map(|row| row.trim_end())
+                    .skip_while(|row| *row != request)
+                    .skip(1)
+                    .take_while(|row| !row.starts_with("[service stderr: "))
+                    .filter(|row| !row.is_empty())
+                    .collect::<Vec<_>>();
+                let matches = shown.len() == expected.len()
+                    && shown
+                        .iter()
+                        .zip(expected)
+                        .all(|(row, start)| row.starts_with(start));
+                if matches {
+                    Ok(())
+                } else {
+                    Err(format!("the tail shows {shown:?}"))
+                }
+            });
+        };
+        let header = format!("[agent transcript: {}", root.join(turn).display());
+        let header = header.chars().take(100).collect::<String>();
+        let started = format!("  {turn} started");
+        let working = format!("  {turn} still working");
+        picker.send(&format!("m{turn}\r"));
+        wait(&mut picker, &[&header, &started]);
+        fs::write(root.join(format!("{turn}.more")), "").expect("let the agent go on");
+        wait(&mut picker, &[&header, &started, &working]);
+        fs::write(root.join(format!("{turn}.end")), "").expect("let the turn end");
+        wait(&mut picker, &[&format!("  < reply of {turn}")]);
+    }
+    picker.send("q");
+    assert!(picker.wait_for_exit().success(), "picker failed");
+}
