@@ -10,11 +10,12 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.24.0 … v0.23.0 (2026-12-25)
+## v0.25.0 … v0.23.0 (2026-12-25)
 
 ### Features
 - feat(release): publish each merge under the npm beta tag and promote one stable release a day (#459)
 - feat(pick): show the live transcript of a running agent turn (#475) (#479)
+- feat(service): remove records of long-dead sessions (#476) (#480)
 
 ### Fixes
 - fix(service): keep a task timeout across a supervisor crash (#460)
