@@ -2,6 +2,7 @@
 'use strict';
 
 const { spawn, spawnSync } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -69,6 +70,24 @@ function parseInstallArgs(argv) {
   return { prefix, silent };
 }
 
+// Renames a complete copy over destPath: a running executable cannot be written
+// in place (ETXTBSY), and an interrupted write would truncate it.
+function replaceBinary(source, destPath) {
+  const tempPath = path.join(path.dirname(destPath), `.baton-install-${crypto.randomUUID()}`);
+  try {
+    fs.copyFileSync(source, tempPath, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(tempPath, 0o755);
+    fs.renameSync(tempPath, destPath);
+  } catch (error) {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // Report the original error, not the cleanup's.
+    }
+    throw error;
+  }
+}
+
 function installNativeBinary(argv, { platform = process.platform, homeDir = os.homedir() } = {}) {
   const { prefix, silent } = parseInstallArgs(argv);
 
@@ -102,8 +121,7 @@ function installNativeBinary(argv, { platform = process.platform, homeDir = os.h
 
   try {
     fs.mkdirSync(destDir, { recursive: true });
-    fs.copyFileSync(source, destPath);
-    fs.chmodSync(destPath, 0o755);
+    replaceBinary(source, destPath);
   } catch (error) {
     if (error.code === 'EACCES') {
       console.error(`baton: permission denied writing ${destPath} — re-run under sudo`);
