@@ -347,6 +347,28 @@ impl RecordStore {
         }
     }
 
+    /// Sets the modification time of `id`'s record file to now. A record that
+    /// is already gone is left absent.
+    pub(super) fn touch(&self, id: &str) -> Result<()> {
+        let path = self.path(id)?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now()))
+        {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(BatonError::Io(format!("could not touch {path:?}: {err}"))),
+        }
+    }
+
+    /// Time since `id`'s record file was last modified. `None` when that
+    /// cannot be told, including a modification time in the future.
+    pub(super) fn age(&self, id: &str) -> Option<Duration> {
+        let modified = fs::metadata(self.path(id).ok()?).ok()?.modified().ok()?;
+        SystemTime::now().duration_since(modified).ok()
+    }
+
     pub(super) fn list<Record: DeserializeOwned>(&self) -> Result<Vec<Record>> {
         self.list_with(|message| eprintln!("warning: skipping {message}"))
     }

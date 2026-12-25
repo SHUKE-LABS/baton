@@ -17,7 +17,7 @@ use super::records::{
     control_responses_dir, discard_pending_task_start_request, fresh_request_id, fresh_session_id,
     list_session_records, list_session_records_with, list_task_record_ids, list_task_records,
     mark_task_start_rollback, read_session_record, read_task_record, reclaim_control_responses,
-    reclaim_stale_requests, remove_session_record, responses_dir, start_channel,
+    reclaim_stale_requests, remove_session_record, responses_dir, session_records, start_channel,
     take_task_start_response_locked, task_cancel_dir, task_channel, task_start_ack_exists,
     task_start_response_boundary_exists, task_start_response_id, write_session_record,
     write_start_response,
@@ -101,6 +101,13 @@ pub(super) const CONTROL_AWAIT_MS: u64 = 30_000;
 /// Retention for a response whose namespace-side caller disappeared (most
 /// notably when `service stop` stops the session containing its own caller).
 pub(super) const CONTROL_RESPONSE_RETENTION_MS: u64 = 60_000;
+/// Default milliseconds the record of a dead session is kept, when
+/// `baton service run` omits `--session-retention`.
+pub(super) const DEFAULT_SESSION_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+/// Interval between [`prune_dead_sessions`] passes. Each pass probes every
+/// recorded session, which spawns `ps` on macOS, so it does not run on every
+/// tick.
+const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// Bound on the cooperative `serve --stop` grace before escalating to the
 /// platform's forceful termination (`SIGTERM`/`SIGKILL` on Unix,
 /// `TerminateJobObject` on Windows).
@@ -168,6 +175,7 @@ pub(super) fn io_err(err: std::io::Error) -> BatonError {
 pub(super) fn run_service<P: ServicePlatform>(
     control: &Path,
     task_retention_ms: u64,
+    session_retention_ms: u64,
     mut out: impl Write,
 ) -> Result<()> {
     fs::create_dir_all(control).map_err(|err| {
@@ -240,6 +248,8 @@ pub(super) fn run_service<P: ServicePlatform>(
     };
     let mut tasks = task_tick::rehydrate_tasks::<P>(control, &clock, task_retention_ms, records)?;
     writeln!(out, "baton service running on {}", control.display()).map_err(io_err)?;
+    let session_retention = Duration::from_millis(session_retention_ms);
+    let mut last_session_prune: Option<Instant> = None;
 
     loop {
         // A failure to check the stop sentinel (as opposed to a clean
@@ -255,6 +265,12 @@ pub(super) fn run_service<P: ServicePlatform>(
         }
         reap_exited(&mut sessions);
         task_tick::tick_tasks::<P>(control, &mut tasks, &clock);
+        if last_session_prune.is_none_or(|at| at.elapsed() >= SESSION_PRUNE_INTERVAL) {
+            last_session_prune = Some(Instant::now());
+            if let Err(err) = prune_dead_sessions(control, session_retention) {
+                eprintln!("warning: baton service failed to remove dead session records: {err}");
+            }
+        }
 
         // One request's failure (a malformed spec, a transient spawn
         // error) must not crash the loop out from under every other
@@ -318,6 +334,47 @@ pub(super) fn run_service<P: ServicePlatform>(
     // delay that admission barrier while the sessions are still live; the
     // teardown client owns their PID-based drain after this lock is dropped.
     drop(lock);
+    Ok(())
+}
+
+/// Removes the record, and on Unix the captured stderr, of every session that
+/// has been dead for at least `retention`.
+///
+/// The record file's modification time is when the session was last seen
+/// alive: each pass renews it for every session not proved dead. Mailbox times
+/// cannot serve, because another session may use the same inbox by now. For
+/// the same reason this only deletes the service's own files; it never
+/// addresses the inbox or signals a process.
+///
+/// A session that still owns a task record is kept, because `service stop` and
+/// `service teardown` reach a task through its session.
+pub(super) fn prune_dead_sessions(control: &Path, retention: Duration) -> Result<()> {
+    let records = session_records(control);
+    let mut expired = Vec::new();
+    // A malformed record is skipped silently: `service status` reports it, and
+    // a warning here would repeat on every pass.
+    for record in list_session_records_with(control, |_| {})? {
+        if is_session_alive(&record) != Liveness::Dead {
+            if let Err(err) = records.touch(&record.id) {
+                eprintln!("warning: baton service could not renew a session record: {err}");
+            }
+        } else if records.age(&record.id).is_some_and(|age| age >= retention) {
+            expired.push(record.id);
+        }
+    }
+    if expired.is_empty() {
+        return Ok(());
+    }
+    let mut admission = AdmissionGuard::acquire(control)?;
+    for id in expired {
+        if !admission.task_ids_for_session(&id)?.is_empty() {
+            continue;
+        }
+        remove_session_record(control, &id)?;
+        #[cfg(unix)]
+        let _ = fs::remove_dir_all(session_logs_dir(control, &id));
+        eprintln!("baton service removed the record of dead session {id}");
+    }
     Ok(())
 }
 

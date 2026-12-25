@@ -6831,6 +6831,104 @@ fn service_stop_of_a_dead_session_spares_the_live_one_on_its_inbox() {
     }
 }
 
+/// Issue #476: a restarted service removes the record of a long-dead session
+/// and leaves the live session that now serves the same inbox running, though
+/// both records are older than the default retention.
+#[cfg(unix)]
+#[test]
+fn service_run_removes_a_long_dead_session_and_spares_the_live_one_on_its_inbox() {
+    let root = TempMailbox::new("service-session-retention");
+    let control = root.path.join("control");
+    let inbox = root.path.join("inbox");
+    let mut first = start_guarded_service(&control);
+    let start = || {
+        let start = start_session_bounded(&root.path, Duration::from_secs(10), &[]);
+        assert!(
+            start.status.success(),
+            "service start succeeds; stderr: {}",
+            String::from_utf8_lossy(&start.stderr)
+        );
+        String::from_utf8_lossy(&start.stdout).trim().to_string()
+    };
+
+    let dead = start();
+    let dead_pid = service_status(&control)["sessions"][0]["pid"]
+        .as_u64()
+        .expect("status reports a PID") as u32;
+    assert_eq!(
+        unsafe { libc::kill(dead_pid as libc::pid_t, libc::SIGKILL) },
+        0
+    );
+    let deadline = integration_test_deadline();
+    while process_is_live(dead_pid) || baton::mailbox::serve_live(&inbox).expect("probe inbox") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the killed serve releases its inbox"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let live = start();
+
+    // The sessions outlive a killed supervisor.
+    first.child_mut(0).kill().expect("kill the supervisor");
+    first.reap(0, "killed supervisor", Duration::from_secs(5), None);
+    for id in [&dead, &live] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(control.join("sessions").join(format!("{id}.json")))
+            .and_then(|file| {
+                file.set_modified(
+                    std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60),
+                )
+            })
+            .expect("backdate the session record");
+    }
+
+    let _second = start_guarded_service(&control);
+    let deadline = integration_test_deadline();
+    let status = loop {
+        let status = service_status(&control);
+        if status["sessions"].as_array().map(Vec::len) == Some(1) {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dead session's record is removed: {status}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status["sessions"][0]["id"], live.as_str());
+    assert_eq!(status["sessions"][0]["liveness"], "live");
+    assert_eq!(
+        session_entries(&control),
+        [live.clone(), format!("{live}.json")]
+    );
+    assert!(
+        !inbox.join("serve.stop").exists(),
+        "no stop request is left in the shared inbox"
+    );
+
+    let request = MessageEnvelope::new(
+        "svc-retention",
+        "conv-svc-retention",
+        "agent-a",
+        "agent-b",
+        MessageKind::Request,
+        "are you still there",
+        1_700_000_000_000,
+    );
+    baton::mailbox::deliver_to(&inbox, &request).expect("deliver to the live session");
+    let answer = root.path.join("outbox").join("svc-retention.json");
+    let deadline = integration_test_deadline();
+    while !answer.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the live session still answers"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Issue #464: a `serve` that neither exits nor takes its inbox lock still
 /// gets a session id once the startup wait ends, and its record was written
 /// before that wait. Reading a FIFO as the registry blocks `serve` there.

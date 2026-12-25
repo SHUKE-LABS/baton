@@ -153,6 +153,7 @@ or isolated control planes. The selected control directory holds:
 
 ```
 baton service run [--control <dir>] [--task-retention <duration>]
+                  [--session-retention <duration>]
 baton service start [--control <dir>] --inbox <dir> --outbox <dir> [--poll-ms <n>]
                     [--agent-cmd <program> [--agent-arg <arg>]... [--agent-cwd <dir>]
                      [--agent-timeout-ms <n>] [--agent-output raw|json [--agent-result-key <key>]]
@@ -177,6 +178,9 @@ baton service teardown [--control <dir>] [--force]
   `mailbox prune --older-than` (e.g. `30m`, `6h`, `2d`) and is rejected as a
   usage error if given as `0` — the window must be strictly positive. Omitted,
   it defaults to 24 hours.
+  **`--session-retention <duration>`** sets how long the record of a dead
+  session is kept, with the same syntax and the same rejection of `0`.
+  Omitted, it defaults to 7 days; see "Dead session retention" below.
 - **`service start`** accepts the session-shaping subset of `baton serve`'s
   flags shown in the synopsis above (`--poll-ms`, `--agent-*`, `--role`, and
   `--registry`), alongside its required `--inbox` and `--outbox` options. The
@@ -813,6 +817,26 @@ identical on both platforms. This retention window applies only to the
 tick-driven reap on delivery; `service stop`/`service teardown` still remove a
 task's terminal record immediately as part of reaping its owning session,
 described next.
+
+### Dead session retention
+
+A session that dies without `service stop` or `service teardown`, for example
+in a crash or a restart of the service, leaves its record behind. `run` removes
+that record, and on Unix the session's captured `stderr.log`, once the session
+has been dead for `--session-retention <duration>` (default 7 days). It checks
+at startup and then once a minute.
+
+The modification time of `sessions/<id>.json` is when the session was last
+seen alive: each check renews it for every session that is not proved dead.
+Mailbox activity does not count, because another session may serve the same
+inbox by now.
+
+- A live session is never removed, whatever its age. Neither is one whose
+  process cannot be identified (`"liveness": "unresolved"`).
+- A dead session is kept while a task record still names it. Removing the
+  session first would leave the task out of reach of `service stop`.
+- Only the service's own files are removed. The inbox and outbox are not
+  touched, no `serve.stop` is written, and no process is signalled.
 
 ### Ownership vs. callback
 

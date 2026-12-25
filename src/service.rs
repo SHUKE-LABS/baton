@@ -226,6 +226,10 @@ pub enum ServiceCommand {
         /// delivered terminal task record is kept before automatic runtime
         /// reaping; `None` uses [`task_tick::DEFAULT_TASK_RETENTION_MS`].
         task_retention_ms: Option<u64>,
+        /// The optional `--session-retention <duration>` milliseconds the
+        /// record of a dead session is kept; `None` uses
+        /// [`control::DEFAULT_SESSION_RETENTION_MS`].
+        session_retention_ms: Option<u64>,
     },
     /// Submit a session spec to a live `Run` and return its session id.
     Start {
@@ -449,15 +453,15 @@ mod imp {
         AdmissionGuard, CONTROL_INFO_FILE, CONTROL_STOP_FILE, CleanupDisposition, ControlLiveness,
         KILL_GRACE_MS, SessionStopGuard, SessionStopMarker, TASK_CONFIRM_READS, TASK_FULL_LISTINGS,
         acquire_control_lock, await_start_response, execute_teardown_with_timeout,
-        handle_start_request, handle_start_request_with, probe_control,
+        handle_start_request, handle_start_request_with, probe_control, prune_dead_sessions,
         reap_session_tasks_with_wait, request_control_stop, request_task_cancel_sentinel,
         rescan_owned_tasks, session_logs_dir, stop_session_record_with_wait,
         take_task_start_response, wait_for_control_release_with_timeout,
     };
     use super::control::{
-        POLL_INTERVAL_MS, acquire_admission_lock, current_baton_exe, execute_outcome,
-        execute_status, execute_stop, execute_task_cancel, execute_task_status, execute_teardown,
-        io_err, is_session_alive, run_service, serve_argv, submit_start_request,
+        DEFAULT_SESSION_RETENTION_MS, POLL_INTERVAL_MS, acquire_admission_lock, current_baton_exe,
+        execute_outcome, execute_status, execute_stop, execute_task_cancel, execute_task_status,
+        execute_teardown, io_err, is_session_alive, run_service, serve_argv, submit_start_request,
         submit_task_start_request,
     };
     use super::records::SessionRecord;
@@ -474,7 +478,7 @@ mod imp {
     #[cfg(test)]
     use super::records::{
         StartResponse, TaskStartResponse, list_session_records, list_task_records,
-        read_session_record, remove_session_record, responses_dir, sessions_dir,
+        read_session_record, remove_session_record, responses_dir, session_records, sessions_dir,
         task_start_ack_exists,
     };
     #[cfg(test)]
@@ -803,11 +807,19 @@ mod imp {
             ServiceCommand::Run {
                 control,
                 task_retention_ms,
+                session_retention_ms,
             } => {
                 let control = crate::roles::resolve_control_dir(control)?;
                 let task_retention_ms =
                     task_retention_ms.unwrap_or(task_tick::DEFAULT_TASK_RETENTION_MS);
-                run_service::<UnixServicePlatform>(&control, task_retention_ms, out)
+                let session_retention_ms =
+                    session_retention_ms.unwrap_or(DEFAULT_SESSION_RETENTION_MS);
+                run_service::<UnixServicePlatform>(
+                    &control,
+                    task_retention_ms,
+                    session_retention_ms,
+                    out,
+                )
             }
             ServiceCommand::Start { control, spec } => {
                 let control = crate::roles::resolve_control_dir(control)?;
@@ -8557,6 +8569,156 @@ mod imp {
                     .is_some(),
                 "the record is kept"
             );
+        }
+
+        const RETENTION: Duration = Duration::from_secs(3_600);
+
+        /// Dates `id`'s record file `age` before now, as if its session was
+        /// last seen alive then.
+        fn backdate_session(control: &Path, id: &str, age: Duration) {
+            let path = session_record_path(control, id).expect("record path");
+            File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now() - age))
+                .expect("backdate session record");
+        }
+
+        /// Writes a record on `dir`'s test inbox whose process is gone, last
+        /// seen alive `age` ago, with a captured stderr log.
+        fn write_dead_session(dir: &Path, id: &str, age: Duration) {
+            let record = SessionRecord {
+                id: id.to_string(),
+                spec: spec(
+                    &dir.join("inbox").display().to_string(),
+                    &dir.join("outbox").display().to_string(),
+                ),
+                pid: u32::MAX - 1,
+                started_at: None,
+                start_epoch_secs: None,
+                stderr_path: String::new(),
+            };
+            write_session_record(dir, &record).expect("write session");
+            let logs = session_logs_dir(dir, id);
+            fs::create_dir_all(&logs).expect("create session logs");
+            fs::write(logs.join("stderr.log"), b"boom").expect("write stderr log");
+            backdate_session(dir, id, age);
+        }
+
+        /// The session ids `service status` reports.
+        fn status_ids(control: &Path) -> Vec<String> {
+            let mut out = Vec::new();
+            execute_status(control, None, false, &mut out).expect("status");
+            let status: serde_json::Value = serde_json::from_slice(&out).expect("status JSON");
+            status["sessions"]
+                .as_array()
+                .expect("sessions")
+                .iter()
+                .map(|session| session["id"].as_str().expect("id").to_string())
+                .collect()
+        }
+
+        /// #476: only the dead session past the retention goes, with its log.
+        /// Its mailbox is fresh and held by another `serve`; neither keeps the
+        /// record, and no mailbox file changes.
+        #[test]
+        fn prune_removes_only_expired_dead_sessions_and_leaves_the_mailbox_alone() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("prune-dead");
+            let (inbox, _lock) = hold_inbox(&dir.path);
+            let outbox = dir.path.join("outbox");
+            for path in [inbox.join("pending"), inbox.join("done"), outbox.clone()] {
+                fs::create_dir_all(&path).expect("create mailbox directory");
+                fs::write(path.join("m-1.json"), b"message").expect("write message");
+            }
+            write_dead_session(&dir.path, "svc-old", RETENTION * 2);
+            write_dead_session(&dir.path, "svc-young", RETENTION / 2);
+
+            prune_dead_sessions(&dir.path, RETENTION).expect("prune");
+
+            assert_eq!(status_ids(&dir.path), ["svc-young"]);
+            assert!(!session_logs_dir(&dir.path, "svc-old").exists());
+            assert!(
+                session_logs_dir(&dir.path, "svc-young")
+                    .join("stderr.log")
+                    .is_file()
+            );
+            for path in [inbox.join("pending"), inbox.join("done"), outbox] {
+                assert_eq!(
+                    fs::read(path.join("m-1.json")).expect("read message"),
+                    b"message"
+                );
+            }
+            assert!(!inbox.join("serve.stop").exists());
+        }
+
+        /// #476: a live session is kept whatever its age, and the pass renews
+        /// its record, so its retention starts when it dies.
+        #[test]
+        fn prune_keeps_and_renews_a_live_session() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("prune-live");
+            let record = session_record_for("svc-live", &dir.path, std::process::id());
+            write_session_record(&dir.path, &record).expect("write session");
+            backdate_session(&dir.path, "svc-live", RETENTION * 2);
+            assert_eq!(is_session_alive(&record), Liveness::Live);
+
+            prune_dead_sessions(&dir.path, RETENTION).expect("prune");
+
+            assert_eq!(status_ids(&dir.path), ["svc-live"]);
+            let age = session_records(&dir.path).age("svc-live").expect("age");
+            assert!(age < RETENTION, "the record is renewed: {age:?}");
+        }
+
+        /// #476: a session whose process cannot be identified is kept.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn prune_keeps_an_unidentified_session() {
+            use std::os::unix::ffi::OsStrExt;
+
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("prune-unidentified");
+            let mut child = Command::new("sh")
+                .args(["-c", "read _"])
+                .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+                .stdin(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn session stand-in");
+            let mut record = session_record_for("svc-unidentified", &dir.path, child.id());
+            record.started_at = None;
+            write_session_record(&dir.path, &record).expect("write session");
+            backdate_session(&dir.path, "svc-unidentified", RETENTION * 2);
+
+            let liveness = is_session_alive(&record);
+            let pruned = prune_dead_sessions(&dir.path, RETENTION);
+            let untouched = child.try_wait().expect("poll stand-in").is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+
+            assert_eq!(liveness, Liveness::Unresolved);
+            pruned.expect("prune");
+            assert!(untouched, "the process is not signalled");
+            assert_eq!(status_ids(&dir.path), ["svc-unidentified"]);
+        }
+
+        /// #476: a dead session is kept while a task record names it, since
+        /// `service stop` finds the task through the session.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn prune_keeps_a_dead_session_that_owns_a_task() {
+            let _guard = serialize_forks_and_locks();
+            let dir = TempDir::new("prune-owner");
+            write_dead_session(&dir.path, "svc-owner", RETENTION * 2);
+            let task = live_task_record("svc-owner", "task-1", std::process::id());
+            write_task_record(&dir.path, &task).expect("write task");
+
+            prune_dead_sessions(&dir.path, RETENTION).expect("prune");
+            assert_eq!(status_ids(&dir.path), ["svc-owner"]);
+
+            remove_task_record(&dir.path, "task-1").expect("remove task");
+            prune_dead_sessions(&dir.path, RETENTION).expect("prune");
+            assert_eq!(status_ids(&dir.path), Vec::<String>::new());
         }
 
         /// #382: a legacy session record with no start key whose argv

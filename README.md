@@ -300,6 +300,11 @@ send, the text stays in the prompt with the error: `Enter` tries again and
 service processes, stale claims, missing mailbox daemons, and a non-zero worker
 error streak.
 
+A dead session leaves the list 7 days after it was last seen alive;
+`baton service run --session-retention <duration>` (e.g. `12h`, `30d`) changes
+that limit. See
+[Dead session retention](docs/service.md#dead-session-retention).
+
 A session without a role is listed by its inbox path, and its tail shows the
 newest messages in its mailbox.
 
