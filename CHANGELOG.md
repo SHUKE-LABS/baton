@@ -10,6 +10,11 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
+## v0.23.0 (2026-12-25)
+
+### Features
+- feat(release): publish each merge under the npm beta tag and promote one stable release a day (#459)
+
 ## v0.22.7 … v0.21.10 (2026-12-24)
 
 ### Features
