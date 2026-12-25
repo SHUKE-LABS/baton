@@ -10,7 +10,7 @@ versioning.
 
 _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 
-## v0.23.8 … v0.23.0 (2026-12-25)
+## v0.23.9 … v0.23.0 (2026-12-25)
 
 ### Features
 - feat(release): publish each merge under the npm beta tag and promote one stable release a day (#459)
@@ -24,6 +24,7 @@ _Generated from release tags with `bash scripts/release.sh generate-changelog`._
 - fix(service): fail service start when the session dies at startup (#470)
 - fix(service): report a startup exit that precedes the identity read (#472)
 - fix(service): admit a task that exits before its identity is read (#473) (#474)
+- fix(service): stop only the session a record describes (#477) (#478)
 
 ## v0.22.7 … v0.21.10 (2026-12-24)
 
