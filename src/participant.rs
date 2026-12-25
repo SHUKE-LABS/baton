@@ -543,12 +543,15 @@ impl TranscriptSlot {
         }
         let dir = std::path::absolute(inbox).ok()?.join(TRANSCRIPT_DIR);
         std::fs::create_dir_all(&dir).ok()?;
-        let path = dir.join(message_id).to_str()?.to_string();
-        // A turn that was killed with `serve` leaves its slot behind.
-        match std::fs::remove_file(&path) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => None,
-            _ => Some(Self { path }),
+        // A turn that was killed with `serve` leaves its slot behind. `serve`
+        // runs one turn at a time, so every slot found here is such a one. Its
+        // message can be claimed again in this turn's batch, and the picker
+        // could not tell which of the two slots is current.
+        for stale in std::fs::read_dir(&dir).ok()? {
+            std::fs::remove_file(stale.ok()?.path()).ok()?;
         }
+        let path = dir.join(message_id).to_str()?.to_string();
+        Some(Self { path })
     }
 }
 
@@ -2319,6 +2322,29 @@ mod tests {
         let expected = dir.path.join(TRANSCRIPT_DIR).join("m-2");
         for response in participant.respond_batch(&batch) {
             assert_eq!(response.body, expected.to_str().unwrap());
+        }
+    }
+
+    /// A killed turn's slot is gone before a batch that claims its message again
+    /// runs, so only the batch's own slot names a transcript.
+    #[test]
+    fn external_agent_batch_clears_the_slot_of_a_killed_turn() {
+        let dir = TempDir::new("ext-transcript-stale");
+        let slots = dir.path.join(TRANSCRIPT_DIR);
+        std::fs::create_dir_all(&slots).expect("create slots");
+        std::fs::write(slots.join("m-1"), "/killed/turn").expect("leave a slot behind");
+        let participant = external_agent(
+            &format!(
+                "cat >/dev/null; echo /some/log > \"$BATON_TRANSCRIPT_FILE\"; ls {TRANSCRIPT_DIR}"
+            ),
+            &dir.path,
+            Duration::from_secs(5),
+        )
+        .with_inbox(&dir.path)
+        .with_input_mode(AgentInputMode::BatchJson);
+        let batch = [request_with_body("m-1", "a"), request_with_body("m-2", "b")];
+        for response in participant.respond_batch(&batch) {
+            assert_eq!(response.body, "m-2\n");
         }
     }
 

@@ -831,7 +831,7 @@ fn transcript_lines(bytes: &[u8]) -> Vec<String> {
 }
 
 /// The readable lines of one JSONL entry whose `message.content` is a text or a
-/// list of `text`, `tool_use` and `tool_result` blocks; `None` for any other
+/// list with a `text`, `tool_use` or `tool_result` block; `None` for any other
 /// line. The text of a `user` entry is the request, which the tail shows above.
 fn transcript_entry(line: &str) -> Option<Vec<String>> {
     let entry: Value = serde_json::from_str(line).ok()?;
@@ -847,6 +847,13 @@ fn transcript_entry(line: &str) -> Option<Vec<String>> {
         Value::Array(blocks) => blocks,
         _ => return None,
     };
+    let known = |block: &Value| {
+        let kind = block.get("type").and_then(Value::as_str);
+        matches!(kind, Some("text" | "tool_use" | "tool_result"))
+    };
+    if !blocks.iter().any(known) {
+        return None;
+    }
     let field = |block: &Value, key: &str| {
         let text = block.get(key).and_then(Value::as_str);
         text.unwrap_or_default().to_string()
@@ -1944,8 +1951,16 @@ mod tests {
             ]
         );
         // JSONL of another shape stays raw.
-        let other = r#"{"type":"response_item","message":"text"}"#;
-        assert_eq!(transcript_lines(other.as_bytes()), [format!("  {other}")]);
+        for other in [
+            r#"{"type":"response_item","message":"text"}"#,
+            r#"{"message":{"role":"assistant","content":[{"type":"output"}]}}"#,
+            r#"{"message":{"role":"user","content":[]}}"#,
+        ] {
+            assert_eq!(transcript_lines(other.as_bytes()), [format!("  {other}")]);
+        }
+        // A request alone is known, and shown above the transcript.
+        let request = r#"{"message":{"role":"user","content":[{"type":"text","text":"go"}]}}"#;
+        assert!(transcript_lines(request.as_bytes()).is_empty());
     }
 
     #[test]
