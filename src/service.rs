@@ -443,17 +443,16 @@ mod task_tick;
 #[cfg(unix)]
 mod imp {
     #[cfg(all(test, target_os = "linux"))]
-    use super::control::{
-        ADMISSION_LOCK_FILE, STOP_GRACE_MS, TASK_NEW_ID_PARSES, request_task_cancel_sentinel,
-    };
+    use super::control::{ADMISSION_LOCK_FILE, STOP_GRACE_MS, TASK_NEW_ID_PARSES};
     #[cfg(test)]
     use super::control::{
         AdmissionGuard, CONTROL_INFO_FILE, CONTROL_STOP_FILE, CleanupDisposition, ControlLiveness,
         KILL_GRACE_MS, SessionStopGuard, SessionStopMarker, TASK_CONFIRM_READS, TASK_FULL_LISTINGS,
         acquire_control_lock, await_start_response, execute_teardown_with_timeout,
         handle_start_request, probe_control, reap_session_tasks_with_wait, request_control_stop,
-        rescan_owned_tasks, session_logs_dir, stop_session_record_with_wait,
-        take_task_start_response, wait_for_control_release_with_timeout,
+        request_task_cancel_sentinel, rescan_owned_tasks, session_logs_dir,
+        stop_session_record_with_wait, take_task_start_response,
+        wait_for_control_release_with_timeout,
     };
     use super::control::{
         POLL_INTERVAL_MS, acquire_admission_lock, current_baton_exe, execute_outcome,
